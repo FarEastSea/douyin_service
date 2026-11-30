@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import and_, select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, selectinload
+from sqlalchemy.orm import contains_eager, defer, selectinload
 from typing import List, Optional
 import asyncio
 import json
@@ -481,62 +481,37 @@ async def list_tasks(
             search_filters.append(DownloadTask.id == int(search_text))
         common_filters.append(or_(*search_filters))
 
-    # 统一关联作品和作者，使分页、总数与状态汇总使用完全相同的筛选语义。
-    base_query = select(DownloadTask).join(
-        Work, DownloadTask.work_id == Work.id
-    ).outerjoin(
-        Author, Work.author_id == Author.id
-    ).options(
-        selectinload(DownloadTask.work).options(
-            selectinload(Work.author),
-            defer(Work._image_urls),
-            defer(Work._live_photo_urls),
-            defer(Work.video_url),
+    base_query = (
+        select(DownloadTask).join(DownloadTask.work).outerjoin(Work.author)
+        .where(*common_filters)
+        .options(
+            defer(DownloadTask.archive_rule_snapshot),
+            contains_eager(DownloadTask.work).load_only(
+                Work.aweme_id, Work.title, Work.work_type, Work.published_at, Work.image_count,
+            ).contains_eager(Work.author).load_only(Author.nickname),
         )
-    ).where(*common_filters)
-    count_query = select(func.count(DownloadTask.id)).select_from(DownloadTask).join(
-        Work, DownloadTask.work_id == Work.id
-    ).outerjoin(
-        Author, Work.author_id == Author.id
-    ).where(*common_filters)
-
-    status_count_query = select(
-        DownloadTask.status,
-        func.count(DownloadTask.id),
-    ).select_from(DownloadTask).join(
-        Work, DownloadTask.work_id == Work.id
-    ).outerjoin(
-        Author, Work.author_id == Author.id
-    ).where(*common_filters).group_by(DownloadTask.status)
+    )
+    status_count_query = select(DownloadTask.status, func.count(DownloadTask.id)).join(DownloadTask.work)
+    if search_text:
+        status_count_query = status_count_query.outerjoin(Work.author)
+    status_count_query = status_count_query.where(*common_filters).group_by(DownloadTask.status)
     
     if status:
         base_query = base_query.where(DownloadTask.status == status)
-        count_query = count_query.where(DownloadTask.status == status)
     
-    # 窗口计数与当页数据一次返回，避免高频轮询每次额外 COUNT。
-    # 批量创建的任务可能共享同一个 created_at。必须用唯一主键打破并列，
-    # 否则数据库可在每次分页查询时以不同顺序返回这些任务。
-    query = base_query.add_columns(
-        func.count(DownloadTask.id).over().label("_total")
-    ).order_by(
+    # 总数从同一筛选条件的状态汇总取得，分页查询只读取当页数据。
+    query = base_query.order_by(
         DownloadTask.created_at.desc(),
         DownloadTask.id.desc(),
     )
     query = query.offset((page - 1) * page_size).limit(page_size)
     
-    result = await db.execute(query)
-    rows = result.all()
+    tasks = (await db.scalars(query)).all()
     status_counts = {
         str(row[0]): int(row[1] or 0)
         for row in (await db.execute(status_count_query)).all()
     }
-    tasks = [row[0] for row in rows]
-    if rows:
-        total = int(rows[0][1] or 0)
-    elif page > 1:
-        total = int((await db.execute(count_query)).scalar() or 0)
-    else:
-        total = 0
+    total = status_counts.get(status, 0) if status else sum(status_counts.values())
     
     # 计算总页数
     pages = (total + page_size - 1) // page_size if total > 0 else 1

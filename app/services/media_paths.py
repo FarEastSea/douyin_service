@@ -31,6 +31,19 @@ def _stat_if_present(path: Path):
         return None
 
 
+def media_file_stat(path_value: str | Path | None) -> tuple[bool, int]:
+    """一次 stat 同时取得普通文件类型和大小，保留空文件与缺失文件的区别。"""
+    if not path_value:
+        return False, 0
+    try:
+        info = Path(path_value).expanduser().stat()
+        if stat.S_ISREG(info.st_mode):
+            return True, info.st_size
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False, 0
+
+
 def _rebase_path_result(
     value: Optional[str],
     old_root: str,

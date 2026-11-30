@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, defer, joinedload
 
 from app.api.exclusions import router as exclusions_router
 from app.api.insights import router as insights_router
@@ -56,6 +56,7 @@ from app.services.unified_task_operations import TaskOperationError, deletion_su
 from app.services.x_cookie_manager import X_COOKIE_CONFIG_KEY
 from app.models.schemas import MessageResponse, UnifiedTaskActionRequest
 from app.services.media_library import douyin_media_type
+from app.services.media_paths import media_file_stat
 from app.services.task_scope import visible_platform_tasks
 
 
@@ -83,16 +84,6 @@ class StorageRepairRequest(BaseModel):
 
 class RetryAllFailedRequest(BaseModel):
     platform: Literal["", "douyin", "x", "tiktok", "weibo", "bilibili", "xhs", "instagram"] = ""
-
-
-def _safe_stat(path_value: str | None) -> tuple[bool, int]:
-    if not path_value:
-        return False, 0
-    try:
-        path = Path(path_value).expanduser()
-        return path.is_file(), path.stat().st_size if path.is_file() else 0
-    except (OSError, RuntimeError, ValueError):
-        return False, 0
 
 
 def _root_check(path_value: str) -> dict[str, Any]:
@@ -194,15 +185,14 @@ async def _latest_artifact_evidence(db: AsyncSession) -> dict[str, dict[str, dic
     """核验最近成功记录对应的本地文件，证明当前版本可继续提供预览。"""
     result: dict[str, dict[str, dict[str, Any]]] = {}
 
-    douyin_rows = (await db.execute(
+    row = (await db.execute(
         select(DownloadTask.id, DownloadTask.file_path, DownloadTask.completed_at)
         .where(DownloadTask.status == "completed", DownloadTask.file_path.is_not(None))
         .order_by(DownloadTask.completed_at.desc().nullslast(), DownloadTask.id.desc())
-        .limit(20)
-    )).all()
-    if douyin_rows:
-        row = douyin_rows[0]
-        exists, size = await asyncio.to_thread(_safe_stat, row.file_path)
+        .limit(1)
+    )).first()
+    if row:
+        exists, size = await asyncio.to_thread(media_file_stat, row.file_path)
         result["douyin"] = {"work": {
             "healthy": exists and size > 0, "task_id": int(row.id), "size_bytes": size,
             "checked_at": datetime.now(timezone.utc).isoformat(),
@@ -224,7 +214,7 @@ async def _latest_artifact_evidence(db: AsyncSession) -> dict[str, dict[str, dic
         if not row:
             continue
         task_id, asset_id, file_path = row
-        exists, size = await asyncio.to_thread(_safe_stat, file_path)
+        exists, size = await asyncio.to_thread(media_file_stat, file_path)
         result.setdefault("x", {})[source_type] = {
             "healthy": exists and size > 0, "task_id": int(task_id),
             "asset_id": int(asset_id), "size_bytes": size,
@@ -252,7 +242,7 @@ async def _latest_artifact_evidence(db: AsyncSession) -> dict[str, dict[str, dic
             if not row:
                 continue
             task_id, asset_id, file_path = row
-            exists, size = await asyncio.to_thread(_safe_stat, file_path)
+            exists, size = await asyncio.to_thread(media_file_stat, file_path)
             result.setdefault(definition.id, {})[source] = {
                 "healthy": exists and size > 0, "task_id": int(task_id),
                 "asset_id": int(asset_id), "size_bytes": size,
@@ -521,14 +511,13 @@ async def _media_summaries(db: AsyncSession, model, task_ids: list[int]) -> dict
     """One asset per task, independent of the number of files in a profile download."""
     if not task_ids:
         return {}
-    groups = (await db.execute(select(
+    groups = select(
         model.task_id, func.min(model.id).label("first_id"), func.count(model.id).label("media_count"),
-    ).where(model.task_id.in_(task_ids)).group_by(model.task_id))).all()
-    if not groups:
-        return {}
-    assets = (await db.execute(select(model).where(model.id.in_([row.first_id for row in groups])))).scalars().all()
-    by_id = {item.id: item for item in assets}
-    return {row.task_id: (by_id.get(row.first_id), int(row.media_count)) for row in groups}
+    ).where(model.task_id.in_(task_ids)).group_by(model.task_id).subquery()
+    rows = await db.execute(
+        select(model, groups.c.media_count).join(groups, model.id == groups.c.first_id)
+    )
+    return {asset.task_id: (asset, count) for asset, count in rows}
 
 
 def _snapshot_values(snapshot: Any, *, douyin: bool = False) -> dict[str, Any]:
@@ -557,7 +546,10 @@ async def unified_task_stats(
     label = ""
     if platform_id == "douyin":
         task = (await db.execute(
-            select(DownloadTask).options(selectinload(DownloadTask.work))
+            select(DownloadTask).options(joinedload(DownloadTask.work).load_only(
+                Work.title, Work.aweme_id, Work.play_count, Work.digg_count, Work.comment_count,
+                Work.share_count, Work.metadata_refreshed_at, Work.discovered_at,
+            ))
             .where(DownloadTask.id == task_id)
         )).scalar_one_or_none()
         if not task:
@@ -579,12 +571,14 @@ async def unified_task_stats(
         }
     elif platform_id == "x":
         task = (await db.execute(
-            select(XDownloadTask)
+            select(XDownloadTask).options(defer(XDownloadTask.output_log))
             .where(XDownloadTask.id == task_id)
         )).scalar_one_or_none()
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
-        asset = (await _media_summaries(db, XMediaAsset, [task.id])).get(task.id, (None, 0))[0]
+        asset = await db.scalar(select(XMediaAsset).where(
+            XMediaAsset.task_id == task.id,
+        ).order_by(XMediaAsset.id).limit(1))
         label = asset.title if asset and asset.title else f"@{task.username}"
         if asset:
             rows = (await db.execute(
@@ -609,7 +603,8 @@ async def unified_task_stats(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="平台不存在") from exc
         task = (await db.execute(
-            select(PlatformDownloadTask)
+            select(PlatformDownloadTask).options(defer(PlatformDownloadTask.output_log),
+                                                 defer(PlatformDownloadTask.instagram_options))
             .where(
                 PlatformDownloadTask.id == task_id,
                 PlatformDownloadTask.platform == platform_id,
@@ -617,7 +612,9 @@ async def unified_task_stats(
         )).scalar_one_or_none()
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
-        asset = (await _media_summaries(db, PlatformMediaAsset, [task.id])).get(task.id, (None, 0))[0]
+        asset = await db.scalar(select(PlatformMediaAsset).where(
+            PlatformMediaAsset.task_id == task.id,
+        ).order_by(PlatformMediaAsset.id).limit(1))
         label = asset.title if asset and asset.title else task.source_key
         if asset:
             rows = (await db.execute(
@@ -678,6 +675,7 @@ async def unified_tasks(
         raise HTTPException(status_code=404, detail="平台不存在")
 
     key_statements = []
+    summary_statements = []
     cacheable = not search and not located_id
     cached_summary = await asyncio.to_thread(_read_status_summary, wanted) if cacheable else None
     status_summary: dict[str, int] = dict(cached_summary or {})
@@ -699,10 +697,9 @@ async def unified_tasks(
             summary_statement = select(DownloadTask.status, func.count(DownloadTask.id).label("task_count"))
             if search:
                 summary_statement = summary_statement.join(DownloadTask.work).join(Work.author)
-            summary_rows = (await db.execute(
+            summary_statements.append(
                 summary_statement.where(*base_conditions).group_by(DownloadTask.status)
-            )).all()
-            _merge_status_rows(status_summary, summary_rows)
+            )
         conditions = [*base_conditions]
         if status:
             conditions.append(DownloadTask.status == status)
@@ -729,11 +726,10 @@ async def unified_tasks(
                 )),
             ))
         if count_statuses:
-            summary_rows = (await db.execute(
+            summary_statements.append(
                 select(XDownloadTask.status, func.count(XDownloadTask.id).label("task_count"))
                 .where(*base_conditions).group_by(XDownloadTask.status)
-            )).all()
-            _merge_status_rows(status_summary, summary_rows)
+            )
         conditions = [*base_conditions]
         if status:
             conditions.append(XDownloadTask.status == status)
@@ -761,11 +757,10 @@ async def unified_tasks(
                 )),
             ))
         if count_statuses:
-            summary_rows = (await db.execute(
+            summary_statements.append(
                 select(PlatformDownloadTask.status, func.count(PlatformDownloadTask.id).label("task_count"))
                 .where(*base_conditions).group_by(PlatformDownloadTask.status)
-            )).all()
-            _merge_status_rows(status_summary, summary_rows)
+            )
         conditions = [*base_conditions]
         if status:
             conditions.append(PlatformDownloadTask.status == status)
@@ -777,6 +772,8 @@ async def unified_tasks(
             ).where(*conditions)
         )
 
+    if summary_statements:
+        _merge_status_rows(status_summary, await db.execute(union_all(*summary_statements)))
     if cacheable and count_statuses:
         await asyncio.to_thread(_write_status_summary, wanted, status_summary)
     totals = status_summary.get(status, 0) if status else sum(status_summary.values())
@@ -800,14 +797,21 @@ async def unified_tasks(
     if ids_by_platform.get("douyin"):
         rows = (await db.execute(
             select(DownloadTask).join(DownloadTask.work).join(Work.author)
-            .options(selectinload(DownloadTask.work).selectinload(Work.author))
+            .options(
+                defer(DownloadTask.archive_rule_snapshot),
+                contains_eager(DownloadTask.work).load_only(
+                    Work.title, Work.aweme_id, Work.published_at, Work.work_type, Work.cover_url,
+                    Work.play_count, Work.digg_count, Work.comment_count, Work.share_count,
+                ).contains_eager(Work.author).load_only(Author.nickname),
+            )
             .where(DownloadTask.id.in_(ids_by_platform["douyin"]))
         )).scalars().all()
         serialized.update({("douyin", task.id): _serialize_douyin_task(task) for task in rows})
     if ids_by_platform.get("x"):
         rows = (await db.execute(
             select(XDownloadTask)
-            .options(selectinload(XDownloadTask.x_author))
+            .options(defer(XDownloadTask.output_log),
+                     joinedload(XDownloadTask.x_author).load_only(XAuthor.display_name))
             .where(XDownloadTask.id.in_(ids_by_platform["x"]))
         )).scalars().all()
         summaries = await _media_summaries(db, XMediaAsset, ids_by_platform["x"])
@@ -817,7 +821,8 @@ async def unified_tasks(
     ]
     if generic_task_ids:
         rows = (await db.execute(
-            select(PlatformDownloadTask)
+            select(PlatformDownloadTask).options(defer(PlatformDownloadTask.output_log),
+                                                 defer(PlatformDownloadTask.instagram_options))
             .where(PlatformDownloadTask.id.in_(generic_task_ids))
         )).scalars().all()
         summaries = await _media_summaries(db, PlatformMediaAsset, generic_task_ids)
@@ -1198,7 +1203,11 @@ async def unified_task_detail(platform: str, task_id: int, db: AsyncSession = De
     if platform == "douyin":
         from app.api.tasks import _serialize_download_task
         task = (await db.execute(select(DownloadTask).options(
-            selectinload(DownloadTask.work).selectinload(Work.author),
+            defer(DownloadTask.archive_rule_snapshot),
+            joinedload(DownloadTask.work).options(
+                defer(Work._image_urls), defer(Work._live_photo_urls), defer(Work.video_url),
+                joinedload(Work.author).load_only(Author.nickname, Author.share_url),
+            ),
         ).where(DownloadTask.id == task_id))).scalar_one_or_none()
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
@@ -1215,7 +1224,7 @@ async def unified_task_detail(platform: str, task_id: int, db: AsyncSession = De
         )
     elif platform == "x":
         task = (await db.execute(select(XDownloadTask).options(
-            selectinload(XDownloadTask.x_author),
+            defer(XDownloadTask.output_log), joinedload(XDownloadTask.x_author).load_only(XAuthor.display_name),
         ).where(XDownloadTask.id == task_id))).scalar_one_or_none()
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
@@ -1228,6 +1237,7 @@ async def unified_task_detail(platform: str, task_id: int, db: AsyncSession = De
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="平台不存在") from exc
         task = (await db.execute(select(PlatformDownloadTask)
+            .options(defer(PlatformDownloadTask.output_log), defer(PlatformDownloadTask.instagram_options))
             .where(PlatformDownloadTask.id == task_id, PlatformDownloadTask.platform == platform))).scalar_one_or_none()
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")

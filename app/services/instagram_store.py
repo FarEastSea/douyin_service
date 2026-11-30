@@ -1,5 +1,6 @@
 """Instagram 的稳定身份与分流订阅状态。"""
 
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from app.services.instagram_runtime import utcnow
 from app.services.platform_task_service import create_platform_task
 
 KINDS = ("posts", "reels", "stories", "highlights")
+STREAMS_BY_WORK_KIND = {"post": ("posts",), "reel": ("posts", "reels"), "story": ("stories",)}
 
 
 def interval_for(kind):
@@ -264,35 +266,47 @@ def work_complete(db, work):
 
 
 def author_payload(db, author):
-    states = list(
-        db.scalars(
-            select(PlatformSubscriptionState)
-            .where(PlatformSubscriptionState.author_id == author.id)
-            .order_by(
-                PlatformSubscriptionState.content_kind,
-                PlatformSubscriptionState.scan_mode,
-            )
-        )
-    )
-    indexed = {}
-    for kind in KINDS:
-        condition = PlatformWork.author_id == author.id
-        if kind == "highlights":
-            ids = (
-                select(InstagramCollectionItem.work_id)
-                .join(InstagramCollection)
-                .where(InstagramCollection.author_id == author.id)
-            )
-            condition = condition & PlatformWork.id.in_(ids)
-        else:
-            condition = condition & PlatformWork.content_kind.in_(
-                {"posts": ("post", "reel"), "reels": ("reel",), "stories": ("story",)}[
-                    kind
-                ]
-            )
-        indexed[kind] = int(
-            db.scalar(select(func.count(PlatformWork.id)).where(condition)) or 0
-        )
+    return author_payloads(db, [author])[0]
+
+
+def author_payloads(db, authors):
+    authors = list(authors)
+    if not authors:
+        return []
+    states = defaultdict(list)
+    for state in db.scalars(
+        select(PlatformSubscriptionState)
+        .where(PlatformSubscriptionState.author_id.in_([author.id for author in authors]))
+        .order_by(PlatformSubscriptionState.author_id, PlatformSubscriptionState.content_kind,
+                  PlatformSubscriptionState.scan_mode)
+    ):
+        states[state.author_id].append(state)
+
+    indexed = defaultdict(Counter)
+    if states:
+        for author_id, kind, count in db.execute(
+            select(PlatformWork.author_id, PlatformWork.content_kind, func.count())
+            .where(PlatformWork.author_id.in_(list(states)),
+                   PlatformWork.content_kind.in_(tuple(STREAMS_BY_WORK_KIND)))
+            .group_by(PlatformWork.author_id, PlatformWork.content_kind)
+        ):
+            for stream in STREAMS_BY_WORK_KIND[kind]:
+                indexed[author_id][stream] += count
+
+        # 同一作品可能进入多个精选集；只计入该作者自己的作品一次。
+        for author_id, count in db.execute(
+            select(InstagramCollection.author_id, func.count(func.distinct(InstagramCollectionItem.work_id)))
+            .join(InstagramCollectionItem, InstagramCollectionItem.collection_id == InstagramCollection.id)
+            .join(PlatformWork, PlatformWork.id == InstagramCollectionItem.work_id)
+            .where(InstagramCollection.author_id.in_(list(states)),
+                   PlatformWork.author_id == InstagramCollection.author_id)
+            .group_by(InstagramCollection.author_id)
+        ):
+            indexed[author_id]["highlights"] = count
+    return [_serialize_author(author, states[author.id], indexed[author.id]) for author in authors]
+
+
+def _serialize_author(author, states, indexed):
     return {
         **{
             key: getattr(author, key)

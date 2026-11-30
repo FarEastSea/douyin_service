@@ -20,6 +20,7 @@ from app.models.models import (
     XDownloadTask,
     XMediaAsset,
 )
+from app.services.media_paths import media_file_stat
 from app.services.storage_maintenance import STORAGE_MISSING_ERROR, find_rebase_candidate
 
 
@@ -37,16 +38,6 @@ def _storage_files(root: Path):
             path = Path(directory) / name
             if not path.is_symlink():
                 yield path
-
-
-def _safe_stat(path_value: str | None) -> tuple[bool, int]:
-    if not path_value:
-        return False, 0
-    try:
-        path = Path(path_value).expanduser()
-        return path.is_file(), path.stat().st_size if path.is_file() else 0
-    except (OSError, RuntimeError, ValueError):
-        return False, 0
 
 
 def _scan_storage_files(
@@ -67,6 +58,8 @@ def _scan_storage_files(
 
     def flush_candidates():
         nonlocal orphan_count
+        if not candidates:
+            return
         referenced = registered(candidates) if registered else set()
         for candidate in candidates:
             if candidate not in referenced:
@@ -85,7 +78,6 @@ def _scan_storage_files(
             scanned_files += 1
             if progress and scanned_files % 1000 == 0:
                 progress({"phase": "files", "scanned_files": scanned_files})
-            resolved = str(path.resolve(strict=False))
             if path.suffix.lower() in {".part", ".tmp", ".downloading"} or path.name.endswith(".downloading.json"):
                 stat = path.stat()
                 age_seconds = max(0, datetime.now().timestamp() - stat.st_mtime)
@@ -94,7 +86,7 @@ def _scan_storage_files(
                 partial_count += 1
                 if len(partials) < sample_limit:
                     partials.append({
-                        "path": resolved,
+                        "path": str(path.resolve(strict=False)),
                         "size_bytes": stat.st_size,
                         "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
                         "stale_seconds": int(age_seconds),
@@ -105,8 +97,10 @@ def _scan_storage_files(
                     ".jpg", ".jpeg", ".png", ".gif", ".webp",
                     ".mp4", ".webm", ".mov", ".m4v",
                 }
-                and resolved not in known
             ):
+                resolved = str(path.resolve(strict=False))
+                if resolved in known:
+                    continue
                 candidates.append(resolved)
                 if len(candidates) >= 200:
                     flush_candidates()
@@ -174,7 +168,7 @@ def run_storage_audit(
             # A previously acknowledged missing file remains in history for auditability,
             # but must not be presented as a fresh, repeatable repair action.
             acknowledged = task_status == "failed" and already_marked_missing
-            exists, size = _safe_stat(normalized)
+            exists, size = media_file_stat(normalized)
             if not exists:
                 rebased = find_rebase_candidate(root, normalized)
                 if rebased is not None:

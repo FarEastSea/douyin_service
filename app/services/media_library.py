@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import BigInteger, Integer, String, case, cast, exists, func, literal, or_, select, union_all
 
 from app.models.models import Author, DownloadTask, OrphanMediaFile, PlatformDownloadTask, PlatformMediaAsset, PlatformWork, Work, XDownloadTask, XMediaAsset
-from app.services.media_paths import resolve_media_path
+from app.services.media_paths import media_file_stat, resolve_media_path
 
 
 PLATFORMS = {"douyin", "x", "tiktok", "weibo", "bilibili", "xhs", "instagram"}
@@ -138,11 +138,7 @@ def serialize_media(row, config) -> dict:
     path_value = item.pop("file_path")
     if item.get("library_status") == "orphaned":
         return _serialize_orphan(item, platform, resource_id, path_value, config)
-    try:
-        path = resolve_media_path(path_value, media_root(config, platform))
-        available = path.is_file() and path.stat().st_size > 0
-    except (OSError, ValueError, RuntimeError):
-        available = False
+    available = _file_available(path_value, media_root(config, platform))
     if platform == "douyin":
         preview = f"/tasks/{resource_id}/preview"
         download = preview
@@ -161,7 +157,8 @@ def serialize_media(row, config) -> dict:
 def _file_available(path_value: str, root: str) -> bool:
     try:
         path = resolve_media_path(path_value, root)
-        return path.is_file() and path.stat().st_size > 0
+        _, size = media_file_stat(path)
+        return size > 0
     except (OSError, ValueError, RuntimeError):
         return False
 

@@ -36,6 +36,7 @@ from app.services.instagram_runtime import (
 )
 from app.services.instagram_store import (
     author_payload,
+    author_payloads,
     configure_subscription,
     work_complete,
 )
@@ -344,7 +345,7 @@ def authors(
         .limit(page_size)
     )
     return {
-        "items": [author_payload(db, row) for row in rows],
+        "items": author_payloads(db, rows),
         "total": total,
         "page": page,
         "pages": max(1, (total + page_size - 1) // page_size),
@@ -552,23 +553,23 @@ def author_collections(
         .order_by(InstagramCollection.id)
         .offset((page - 1) * page_size)
         .limit(page_size)
-    )
+    ).all()
+    work_ids = {row.id: [] for row in rows}
+    if rows:
+        for collection_id, work_id in db.execute(
+            select(InstagramCollectionItem.collection_id, InstagramCollectionItem.work_id)
+            .where(InstagramCollectionItem.collection_id.in_(list(work_ids)))
+            .order_by(InstagramCollectionItem.collection_id, InstagramCollectionItem.position,
+                      InstagramCollectionItem.work_id)
+        ):
+            work_ids[collection_id].append(work_id)
     return {
         "items": [
             {
                 "id": row.id,
                 "title": row.title,
                 "source_url": f"https://www.instagram.com/stories/highlights/{row.external_id}/",
-                "work_ids": list(
-                    db.scalars(
-                        select(InstagramCollectionItem.work_id)
-                        .where(InstagramCollectionItem.collection_id == row.id)
-                        .order_by(
-                            InstagramCollectionItem.position,
-                            InstagramCollectionItem.work_id,
-                        )
-                    )
-                ),
+                "work_ids": work_ids[row.id],
             }
             for row in rows
         ],
