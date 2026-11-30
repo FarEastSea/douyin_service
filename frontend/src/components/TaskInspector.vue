@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onBeforeUnmount, onMounted } from "vue";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { mediaPreviewType, openMedia } from "../media";
 import { useAppStore } from "../stores/app";
 import { bytes, confirmWithOption, dateTime, usePlatformNames } from "../workspace";
@@ -65,7 +65,9 @@ async function refresh() {
         await loadResource(true);
     }
   } catch (e: any) {
-    if (current === sequence) error.value = e.message || "任务状态未确认";
+    if (current !== sequence || key !== props.taskKey) return;
+    if (e instanceof ApiError && e.status === 404) emit("close");
+    else error.value = e.message || "任务状态未确认";
   } finally {
     pollInFlight = false;
   }
@@ -202,7 +204,7 @@ async function deleteRecord() {
     });
     store.notify(result.message || "任务已删除");
     emit("changed");
-    emit("close");
+    if (props.taskKey === item.key) emit("close");
   } catch (e: any) {
     store.notify(e.message, "error");
   } finally {

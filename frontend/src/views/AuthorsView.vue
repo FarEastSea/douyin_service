@@ -211,7 +211,9 @@ async function remove(item: AuthorRecord) {
     ? `删除 ${name(item)} 的订阅、用户和关联数据库记录？已下载的磁盘文件保留。`
     : `删除作者“${name(item)}”、其作品、任务和已下载文件？文件删除不可恢复。`;
   if (!(await confirmAction(message, "删除作者", "删除作者"))) return;
-  if (await action(item, "", "DELETE")) closeAuthor();
+  const platform = props.platform;
+  if (await action(item, "", "DELETE") && platform === props.platform && selected.value === item.id)
+    closeAuthor();
 }
 function openAdd() {
   window.dispatchEvent(

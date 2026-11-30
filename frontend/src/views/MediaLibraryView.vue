@@ -330,10 +330,10 @@ async function removeSelected() {
     else store.notify(result.message || "已删除选中的媒体");
     selected.value = failed.map((item) => item.key);
     if (!failed.length) selecting.value = false;
+    const detailKey = text(route.query.media);
     if (
-      inspected.value &&
-      !failed.some((item) => item.key === inspected.value?.key) &&
-      targets.some((item) => item.key === inspected.value?.key)
+      targets.some((item) => item.key === detailKey) &&
+      !failed.some((item) => item.key === detailKey)
     )
       closeDetail();
     await load();
@@ -364,7 +364,7 @@ async function removeIndexed(item: LibraryMedia) {
       { method: "DELETE" },
     );
     store.notify(result.message || "已删除文件");
-    closeDetail();
+    if (text(route.query.media) === item.key) closeDetail();
     await load();
   } catch (reason: any) {
     store.notify(reason.message || "删除失败", "error");
@@ -397,7 +397,7 @@ async function removeOrphan(item: LibraryMedia) {
       method: "DELETE",
     });
     store.notify(result.message || "已删除文件");
-    closeDetail();
+    if (text(route.query.media) === item.key) closeDetail();
     await load();
   } catch (reason: any) {
     store.notify(reason.message || "删除失败", "error");

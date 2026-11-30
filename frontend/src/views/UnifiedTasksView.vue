@@ -82,6 +82,11 @@ const deleteJob = ref<RetryJob>({ status: "idle" }),
   deleteAllBusy = ref(false),
   deleteJobError = ref("");
 const deleteJobActive = computed(() => ["queued", "running"].includes(deleteJob.value.status));
+watch(deleteJob, (job, previous) => {
+  if (job.job_id && ["completed", "partial", "interrupted"].includes(job.status) &&
+      (previous.job_id !== job.job_id || previous.status !== job.status) && inspectedKey.value)
+    void inspector.value?.refresh();
+});
 const deleteJobNames: Record<string, string> = {
   queued: "等待后台删除",
   running: "正在删除失败任务",
@@ -329,6 +334,7 @@ async function runAction(taskKeys: string[], action: TaskAction) {
     });
     const failed = result.data?.failed || [];
     actionFailures.value = failed;
+    if (action === "delete" && result.data?.succeeded.includes(inspectedKey.value)) closeTask();
     store.notify(
       result.message || "操作完成",
       failed.length ? (result.success ? "info" : "error") : "success",

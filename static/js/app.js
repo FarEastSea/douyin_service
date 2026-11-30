@@ -1856,7 +1856,7 @@
                     menu.removeAttribute('open');
                 }
             });
-        });
+        }, true);
 
         window.addEventListener('resize', () => {
             fitMediaPreview();

@@ -238,7 +238,7 @@ async function remove(work: Work) {
   try {
     await api(`/works/${work.id}`, { method: "DELETE" });
     store.notify("作品已删除");
-    closeDetail();
+    if (detailId.value === work.id) closeDetail();
     await load();
   } catch (error: any) {
     store.notify(error.message || "删除失败", "error");
@@ -248,10 +248,11 @@ async function remove(work: Work) {
 }
 async function batchDelete() {
   if (batchDeleting.value || busyIds.value.length) return;
+  const workIds = [...selected.value];
   if (
-    !selected.value.length ||
+    !workIds.length ||
     !(await confirmAction(
-      `确定删除选中的 ${selected.value.length} 个作品、关联任务和已下载文件？订阅不会自动重新下载这些作品。`,
+      `确定删除选中的 ${workIds.length} 个作品、关联任务和已下载文件？订阅不会自动重新下载这些作品。`,
     ))
   )
     return;
@@ -261,9 +262,10 @@ async function batchDelete() {
     const result = await api<any>("/works/batch-delete", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ work_ids: selected.value }),
+      body: JSON.stringify({ work_ids: workIds }),
     });
     store.notify(result.message || "批量删除完成");
+    if (workIds.includes(detailId.value)) closeDetail();
     selected.value = [];
     await load();
   } catch (error: any) {

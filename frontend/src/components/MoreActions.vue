@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, useId } from "vue";
-import { Ellipsis, X } from "@lucide/vue";
+import { Ellipsis } from "@lucide/vue";
 import { focusFirst, restoreFocus, rememberMenuOrigin, releaseMenuOrigin } from "../focus";
 withDefaults(defineProps<{ label?: string }>(), { label: "更多操作" });
 const open = ref(false),
@@ -8,15 +8,21 @@ const open = ref(false),
   panel = ref<HTMLElement | null>(null),
   id = useId();
 const position = ref({ top: "0px", left: "0px" });
+let dismissTimer: number | undefined;
 function close() {
+  window.clearTimeout(dismissTimer);
   releaseMenuOrigin(trigger.value);
   const previousPanel = panel.value;
   open.value = false;
+  document.removeEventListener("focusin", focusChanged);
   document.removeEventListener("keydown", keydown, true);
   void nextTick(() => {
     if (document.activeElement === document.body || previousPanel?.contains(document.activeElement))
       restoreFocus(trigger.value);
   });
+}
+function focusChanged(event: FocusEvent) {
+  if (panel.value && event.target instanceof Node && !panel.value.contains(event.target)) close();
 }
 function keydown(event: KeyboardEvent) {
   if (event.key === "Escape") {
@@ -49,6 +55,7 @@ async function show() {
   rememberMenuOrigin(trigger.value);
   open.value = true;
   document.addEventListener("keydown", keydown, true);
+  document.addEventListener("focusin", focusChanged);
   await nextTick();
   panel.value
     ?.querySelectorAll("button,a")
@@ -56,12 +63,19 @@ async function show() {
   focusFirst(panel.value);
 }
 function choose(event: MouseEvent) {
-  if ((event.target as HTMLElement).closest("button:not(:disabled),a")) {
-    rememberMenuOrigin(trigger.value);
-    close();
-  }
+  if (!(event.target instanceof Element && event.target.closest("button:not(:disabled),a[href]")))
+    return;
+  // Capture eligibility before the action disables its button. Let the click finish
+  // before unmounting the slot so the button or link still receives the activation.
+  window.clearTimeout(dismissTimer);
+  dismissTimer = window.setTimeout(close, 0);
 }
-onBeforeUnmount(() => document.removeEventListener("keydown", keydown, true));
+onBeforeUnmount(() => {
+  window.clearTimeout(dismissTimer);
+  if (open.value) releaseMenuOrigin(trigger.value);
+  document.removeEventListener("focusin", focusChanged);
+  document.removeEventListener("keydown", keydown, true);
+});
 </script>
 <template>
   <button
@@ -95,7 +109,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keydown, true));
         <header>
           <strong>{{ label }}</strong>
         </header>
-        <div @click="choose"><slot /></div>
+        <div @click.capture="choose"><slot /></div>
       </section>
     </div>
   </Teleport>

@@ -121,6 +121,7 @@ function openCommand() {
   commandOpen.value = true;
 }
 const mobileNavigationOpen = computed(() => mobileViewport.value && store.sidebarOpen);
+watch(() => route.fullPath, closeSidebar);
 
 function toggleSidebar() {
   dismissSidebar();
