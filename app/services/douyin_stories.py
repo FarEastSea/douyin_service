@@ -12,6 +12,7 @@ import requests
 from app.core.request_budget import DouyinScanDeadlineExceeded, budget_sleep, remaining_timeout
 from app.services.douyin_account import DouyinRequestContext
 from app.services.douyin_cookie import parse_cookie_header
+from app.services.douyin_identity import verified_author_uid
 from app.services.vendor.douyin_mobile_signer.argus import Argus
 from app.services.vendor.douyin_mobile_signer.gorgon import get_xgorgon
 from app.services.vendor.douyin_mobile_signer.ladon import Ladon
@@ -158,9 +159,9 @@ class DouyinStories:
         try:
             payload = response.json()
         except ValueError:
-            raise StoryRequestError("日常接口未返回有效数据", stop=True) from None
+            raise StoryRequestError("抖音移动端接口未返回有效数据", stop=path != PROFILE) from None
         if not isinstance(payload, dict):
-            raise StoryRequestError("日常接口返回的数据格式异常", stop=True)
+            raise StoryRequestError("抖音移动端接口返回的数据格式异常", stop=path != PROFILE)
         status = str(payload.get("status_code"))
         login_tip = payload.get("not_login_module")
         if status in {"8", "12", "2483"} or (isinstance(login_tip, dict) and login_tip.get("guide_login_tip_exist")):
@@ -169,14 +170,17 @@ class DouyinStories:
             raise StoryRequestError("日常接口拒绝请求，请检查账号是否可在 App 中查看该作者的日常")
         return payload
 
+    def fetch_author_uid(self, sec_uid: str) -> str:
+        user = self._get(PROFILE, sec_user_id=sec_uid).get("user")
+        uid = verified_author_uid(user, sec_uid)
+        if uid is None:
+            raise StoryRequestError("日常接口未能确认作者身份")
+        return uid
+
     def list_active(
-        self, sec_uid: str, *, target: str | None = None,
+        self, sec_uid: str, *, uid: str, target: str | None = None,
         known_ids: Callable[[set[str]], set[str]] | None = None,
     ) -> StoryScan:
-        user = self._get(PROFILE, sec_user_id=sec_uid).get("user")
-        uid = _number(user.get("uid")) if isinstance(user, dict) and user.get("sec_uid") == sec_uid else ""
-        if not uid or uid == "0":
-            raise StoryRequestError("日常接口未能确认作者身份")
         active = self._get(
             STORIES, to_uid=uid, offset=0, story_ttl=7, active_data_size=20,
             month_data_size=4, insert_ids="", delete_ids="",

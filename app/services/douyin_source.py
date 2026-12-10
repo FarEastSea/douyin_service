@@ -70,7 +70,8 @@ class DouyinSource(Protocol):
     """抖音采集契约；不包含文件落盘和断点续传。"""
 
     def resolve_input(self, raw_input: str) -> ResolvedDouyinInput: ...
-    def fetch_profile(self, sec_uid: str) -> dict[str, Any]: ...
+    def fetch_profile(self, sec_uid: str, *, deadline: float | None = None) -> dict[str, Any]: ...
+    def normalize_story(self, item: dict, sec_uid: str) -> dict[str, Any] | None: ...
     def list_works(
         self, sec_uid: str, *, cursor: int | str = 0, count: int = 42
     ) -> DouyinWorkPage: ...
@@ -124,8 +125,15 @@ class DouyinWebAdapter:
             "aweme_id": aweme_id,
         }
 
-    def fetch_profile(self, sec_uid: str) -> dict[str, Any]:
-        return self._downloader.get_author_info(sec_uid)
+    def fetch_profile(self, sec_uid: str, *, deadline: float | None = None) -> dict[str, Any]:
+        if deadline is None:
+            return self._downloader.get_author_info(sec_uid)
+        previous_deadline = self._downloader.deadline
+        self._downloader.deadline = deadline
+        try:
+            return self._downloader.get_author_info(sec_uid)
+        finally:
+            self._downloader.deadline = previous_deadline
 
     def list_works(
         self, sec_uid: str, *, cursor: int | str = 0, count: int = 42

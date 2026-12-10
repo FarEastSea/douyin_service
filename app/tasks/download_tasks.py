@@ -498,33 +498,44 @@ def _queue_scanned_works(
     }
 
 
-@celery_app.task(name="app.tasks.download_tasks.check_douyin_stories", soft_time_limit=1080, time_limit=1140)
-def check_douyin_stories(author_id: int | None = None):
+def _story_author_uid(author: Author, source: DouyinSource, stories: DouyinStories) -> str:
+    if author.douyin_uid:
+        return author.douyin_uid
+    profile = source.fetch_profile(author.sec_uid, deadline=stories.deadline)
+    return profile.get("douyin_uid") or stories.fetch_author_uid(author.sec_uid)
+
+
+@celery_app.task(bind=True, name="app.tasks.download_tasks.check_douyin_stories",
+                 soft_time_limit=1080, time_limit=1140)
+def check_douyin_stories(self, author_id: int | None = None, *, force: bool = False):
     """Check time-limited media independently of the ordinary work cadence."""
     deadline = time.monotonic() + 17 * 60
+    manual_check = force and author_id is not None
     db = get_sync_db()
     token = uuid4().hex
     acquired = False
-    checked = queued = warnings = 0
+    checked = found = queued = warnings = 0
     try:
         runtime = get_runtime_config_sync(db)
-        if not runtime["douyin_story_enabled"] or (author_id is None and not runtime["auto_check_enabled"]):
+        if not runtime["douyin_story_enabled"] or (not manual_check and not runtime["auto_check_enabled"]):
             return {"skipped": True, "reason": "disabled"}
         if _deployment_in_progress() or redis_client.get_douyin_risk_state()["active"]:
             return {"skipped": True, "reason": "paused"}
         acquired = bool(redis_client.redis_client.set(SUBSCRIPTION_CHECK_LOCK_KEY, token, nx=True, ex=1200))
         if not acquired:
+            if not manual_check:
+                raise self.retry(countdown=20, max_retries=120)
             return {"skipped": True, "reason": "subscription_in_progress"}
         query = select(Author.id)
-        if author_id is None:
+        if not manual_check:
             query = query.where(Author.is_subscribed.is_(True))
-        else:
+        if author_id is not None:
             query = query.where(Author.id == author_id)
         author_ids = db.scalars(query.order_by(
             Author.last_story_check_at.is_(None).desc(), Author.last_story_check_at.asc(), Author.id,
         )).all()
         if not author_ids:
-            return {"checked": 0, "queued": 0}
+            return {"checked": 0, "found": 0, "queued": 0, "warnings": 0}
         context = get_request_context_sync(db)
         source = build_douyin_source(context.cookie, runtime_config=runtime, request_context=context)
         with DouyinStories(context, delay=runtime["douyin_request_delay"], deadline=deadline) as stories:
@@ -534,7 +545,7 @@ def check_douyin_stories(author_id: int | None = None):
                 if _author_is_being_deleted(current_id, "check_douyin_stories"):
                     continue
                 author = db.get(Author, current_id, populate_existing=True)
-                if author is None or (author_id is None and not author.is_subscribed):
+                if author is None or (not manual_check and not author.is_subscribed):
                     continue
                 try:
                     def known_ids(ids):
@@ -542,21 +553,24 @@ def check_douyin_stories(author_id: int | None = None):
                             Work.aweme_id.in_(ids), Work.is_story.is_(True),
                         ))) if ids else set()
 
-                    scan = stories.list_active(author.sec_uid, known_ids=known_ids)
+                    uid = _story_author_uid(author, source, stories)
+                    scan = stories.list_active(author.sec_uid, uid=uid, known_ids=known_ids)
                     payloads = [payload for item in scan.items.values()
                                 if (payload := source.normalize_story(item, author.sec_uid))]
                     if _author_is_being_deleted(author.id, "check_douyin_stories:before_queue"):
                         db.rollback()
                         continue
                     author = db.get(Author, current_id, populate_existing=True)
-                    if author is None or (author_id is None and not author.is_subscribed):
+                    if author is None or (not manual_check and not author.is_subscribed):
                         continue
                     if payloads:
                         result = _queue_scanned_works(db, author, payloads)
                         queued += result["file_tasks"]
+                    author.douyin_uid = uid
                     author.last_story_check_at = datetime.now()
                     db.commit()
                     checked += 1
+                    found += len(scan.items)
                     if scan.warning:
                         warnings += 1
                         redis_client.append_activity_log("warning", "task", f"日常列表未查完 · {author.nickname or author.id}", scan.warning)
@@ -587,9 +601,9 @@ def check_douyin_stories(author_id: int | None = None):
         db.close()
     redis_client.append_activity_log(
         "warning" if warnings else "info", "task", "抖音日常检查结束",
-        f"已检查 {checked} 位作者，提交 {queued} 个文件任务，{warnings} 个提示",
+        f"已检查 {checked} 位作者，发现 {found} 条日常，提交 {queued} 个文件任务，{warnings} 个提示",
     )
-    return {"checked": checked, "queued": queued, "warnings": warnings}
+    return {"checked": checked, "found": found, "queued": queued, "warnings": warnings}
 
 
 def _refresh_work_assets(work, author, source, context, runtime):
@@ -599,13 +613,15 @@ def _refresh_work_assets(work, author, source, context, runtime):
     with DouyinStories(
         context, delay=delay, deadline=time.monotonic() + max(35, 2 * delay + 30),
     ) as stories:
-        scan = stories.list_active(author.sec_uid, target=work.aweme_id)
+        uid = _story_author_uid(author, source, stories)
+        scan = stories.list_active(author.sec_uid, uid=uid, target=work.aweme_id)
     item = scan.items.get(work.aweme_id)
     if item is None:
         raise StoryRequestError(scan.warning or "该日常已过期或对当前账号不可见")
     payload = source.normalize_story(item, author.sec_uid)
     if payload is None:
         raise StoryRequestError("抖音未返回该日常的可用媒体地址")
+    author.douyin_uid = uid
     return payload
 
 
@@ -623,6 +639,8 @@ def sync_author_profile(author: Author, source: DouyinSource) -> dict:
     account_status = profile.get("account_status", "active")
     account_status_label = profile.get("account_status_label", "正常")
     account_status_detail = profile.get("account_status_detail")
+    if profile.get("douyin_uid"):
+        author.douyin_uid = profile["douyin_uid"]
 
     if nickname and account_status == "active":
         author.nickname = nickname

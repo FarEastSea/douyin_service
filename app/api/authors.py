@@ -301,6 +301,8 @@ async def add_author(
         if existing:
             if request.is_subscribed:
                 existing.is_subscribed = True
+            if author_info.get("douyin_uid"):
+                existing.douyin_uid = author_info["douyin_uid"]
             if stable_share_url and existing.share_url != stable_share_url:
                 existing.share_url = stable_share_url
             latest_nickname = author_info.get("nickname")
@@ -343,6 +345,7 @@ async def add_author(
         # 创建作者
         author = Author(
             sec_uid=sec_uid,
+            douyin_uid=author_info.get("douyin_uid"),
             nickname=author_info.get("nickname"),
             share_url=stable_share_url,
             avatar_url=author_info.get("avatar_url"),
@@ -1025,7 +1028,7 @@ async def check_author_updates(author_id: int, db: AsyncSession = Depends(get_as
     message = "检查任务已提交"
     if runtime["douyin_story_enabled"]:
         try:
-            story_task = await asyncio.to_thread(check_douyin_stories.delay, author_id)
+            story_task = await asyncio.to_thread(check_douyin_stories.delay, author_id, force=True)
             data["story_task_id"] = story_task.id
             message = "作品和日常检查任务已提交"
         except Exception:

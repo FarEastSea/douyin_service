@@ -52,6 +52,7 @@ class Author(Base):
     
     id = Column(Integer, primary_key=True, autoincrement=True)
     sec_uid = Column(String(255), unique=True, nullable=False, index=True)
+    douyin_uid = Column(String(24))
     nickname = Column(String(255))
     share_url = Column(Text)
     avatar_url = Column(Text)  # 头像URL

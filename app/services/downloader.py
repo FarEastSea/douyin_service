@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from app.core.config import settings
 from app.services.douyin_author_status import explicit_author_status
+from app.services.douyin_identity import verified_author_uid
 from app.core import redis_client
 from app.core.network_security import get_douyin_response, validate_douyin_url
 from app.core.runtime_config import get_cached_runtime_config
@@ -311,6 +312,7 @@ class DouyinDownloader:
             'nickname': _normalize_optional_text(author.get('nickname')),
             'avatar_url': _extract_best_avatar_url(author),
             'sec_uid': sec_uid,
+            'douyin_uid': verified_author_uid(author, fallback_sec_uid or sec_uid),
             'profile_url': DouyinDownloader.build_author_profile_url(sec_uid),
         }
 
