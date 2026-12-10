@@ -10,7 +10,12 @@ from app.models.schemas import MessageResponse
 from app.core import redis_client
 from app.core.config import settings
 from app.core.env_config import FIELD_MAP, read_env_file, check_download_directory
-from app.core.runtime_config import RUNTIME_CONFIG_ENV_KEYS, save_runtime_config as persist_runtime_config
+from app.core.runtime_config import (
+    RUNTIME_CONFIG_ENV_KEYS,
+    coerce_runtime_value,
+    get_runtime_schema,
+    stage_runtime_config,
+)
 from app.core.queue_configuration import QueueDrainRequired, resuming_change, stage_queue_change
 from app.core.config_transaction import configuration_session
 from app.services.douyin_cookie import require_douyin_uifid
@@ -152,16 +157,19 @@ async def _save_configuration(db: AsyncSession, values: dict, *, preview: bool =
         raise HTTPException(status_code=400, detail={"message": "部分配置格式不正确", "field_errors": errors}) from exc
     for key, minimum, maximum in (("MAX_CONCURRENT_DOWNLOADS", 1, 20), ("DB_PORT", 1, 65535),
                                   ("DOWNLOAD_CHUNK_SIZE", 1, 64 * 1024 * 1024)):
-        if key in updates and not minimum <= int(updates[key]) <= maximum:
+        if key in updates and not minimum <= getattr(candidate, key) <= maximum:
             raise field_error(key, f"{FIELD_MAP[key].label}必须介于 {minimum} 和 {maximum} 之间")
-    from app.core.runtime_config import _coerce_value
-    runtime_by_env = {env_key: runtime_key for runtime_key, env_key in RUNTIME_CONFIG_ENV_KEYS.items()}
-    for key, value in updates.items():
-        if key in runtime_by_env:
-            try:
-                _coerce_value(runtime_by_env[key], value, strict=True)
-            except ValueError as exc:
-                raise field_error(key, str(exc)) from exc
+    runtime_schema = get_runtime_schema(candidate)
+    runtime_updates = {}
+    for runtime_key, env_key in RUNTIME_CONFIG_ENV_KEYS.items():
+        if env_key not in updates:
+            continue
+        try:
+            runtime_updates[runtime_key] = coerce_runtime_value(
+                getattr(candidate, env_key), runtime_schema[runtime_key], strict=True,
+            )
+        except ValueError as exc:
+            raise field_error(env_key, str(exc)) from exc
     if set(updates) & {"DB_TYPE", "DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME"}:
         error = await asyncio.to_thread(_check_database, connection_values, require_schema=True)
         if error:
@@ -184,18 +192,11 @@ async def _save_configuration(db: AsyncSession, values: dict, *, preview: bool =
         if field.required and not str(value if value is not None else "").strip():
             raise field_error(key, f"{field.label}不能为空")
 
-    download_error = await asyncio.to_thread(
-        check_download_directory,
-        {**current, **updates},
-    )
-    if download_error:
-        raise field_error(download_error["key"] if download_error["key"] in FIELD_MAP else "DOWNLOAD_ROOT", download_error["message"])
-
-    runtime_updates = {
-        runtime_by_env[key]: value
-        for key, value in updates.items()
-        if key in runtime_by_env
-    }
+    if path_keys.intersection(updates):
+        download_error = await asyncio.to_thread(check_download_directory, {**current, **updates})
+        if download_error:
+            key = download_error["key"]
+            raise field_error(key if key in FIELD_MAP else "DOWNLOAD_ROOT", download_error["message"])
 
     requested_admin_token = updates.get("ADMIN_TOKEN")
     requested_admin_token_text = str(requested_admin_token).strip() if requested_admin_token is not None else ""
@@ -208,11 +209,11 @@ async def _save_configuration(db: AsyncSession, values: dict, *, preview: bool =
     try:
         runtime_environment = {}
         if runtime_updates:
-            runtime_environment = await persist_runtime_config(db, runtime_updates, commit=False)
+            runtime_environment = await stage_runtime_config(db, runtime_updates)
 
         environment_updates = {
             key: value for key, value in updates.items()
-            if key not in runtime_by_env
+            if key not in runtime_environment
             and key not in {"DOUYIN_COOKIE", *GENERIC_PLATFORM_COOKIE_KEYS}
         }
         old_douyin, new_douyin = active_settings.DOWNLOAD_DIR, candidate.DOWNLOAD_DIR
@@ -284,6 +285,7 @@ async def _save_configuration(db: AsyncSession, values: dict, *, preview: bool =
             "restart_keys": restart_keys,
             "migrated_paths": path_changes,
             "admin_token": new_admin_token,
+            "runtime_config": runtime_updates,
             "values": {key: value for key, value in {**environment_updates, **runtime_environment}.items()
                        if key in updates and key in FIELD_MAP and not FIELD_MAP[key].secret},
         },

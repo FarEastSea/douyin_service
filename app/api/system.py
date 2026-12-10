@@ -43,10 +43,9 @@ from app.core.network_security import validate_database_test_target
 from app.core.health import build_readiness
 from app.core.runtime_config import (
     RUNTIME_CONFIG_ENV_KEYS,
-    RUNTIME_CONFIG_SCHEMA,
+    RuntimeConfigUpdate,
     get_runtime_schema,
     get_runtime_config,
-    save_runtime_config as persist_runtime_config,
 )
 
 from app.services.media_paths import migrate_download_paths
@@ -68,23 +67,6 @@ GENERIC_PLATFORM_CONFIG = {
 GENERIC_PLATFORM_COOKIE_KEYS = {
     cookie_key for _, _, cookie_key in GENERIC_PLATFORM_CONFIG.values()
 }
-
-
-class RuntimeConfigUpdate(BaseModel):
-    auto_check_enabled: Optional[bool] = None
-    subscription_check_interval: Optional[int] = None
-    douyin_request_delay: Optional[float] = None
-    douyin_risk_cooldown_seconds: Optional[int] = None
-    douyin_risk_auto_retry: Optional[bool] = None
-    author_check_delay: Optional[float] = None
-    download_timeout: Optional[int] = None
-    download_retry_count: Optional[int] = None
-    download_retry_delay: Optional[int] = None
-    stuck_task_timeout: Optional[int] = None
-    subscription_known_streak: Optional[int] = None
-    subscription_max_pages: Optional[int] = None
-    subscription_safe_lookback_pages: Optional[int] = None
-    subscription_full_reconcile_interval: Optional[int] = None
 
 
 class CompleteConfigUpdate(BaseModel):
@@ -218,6 +200,8 @@ async def get_runtime_settings(db: AsyncSession = Depends(get_async_db)):
             "max": spec.get("max"),
             "unit": spec.get("unit"),
             "default": spec.get("default"),
+            "env_key": spec["env_key"],
+            "min_env_key": spec.get("min_key"),
         }
         for key, spec in get_runtime_schema().items()
     }
@@ -256,22 +240,20 @@ async def update_runtime_settings(
     db: AsyncSession = Depends(get_async_db),
 ):
     """更新运行期配置，保存到 system_config、.env 并同步缓存"""
-    try:
-        from app.core.configuration_service import save_configuration
-        updates = request.model_dump(exclude_unset=True)
-        config = await get_runtime_config(db)
-        saved = await save_configuration(db, {RUNTIME_CONFIG_ENV_KEYS[key]: value for key, value in updates.items()
-                                      if key in RUNTIME_CONFIG_ENV_KEYS and value is not None})
-        config.update({key: value for key, value in updates.items() if value is not None})
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    from app.core.configuration_service import save_configuration
 
-    await record_configuration_activity(
-        "运行配置已更新",
-        ", ".join(sorted(request.model_dump(exclude_unset=True).keys())) or "无变化",
+    updates = request.model_dump(exclude_none=True)
+    config = await get_runtime_config(db)
+    saved = await save_configuration(
+        db, {RUNTIME_CONFIG_ENV_KEYS[key]: value for key, value in updates.items()},
     )
-    return MessageResponse(success=True, message=saved.message,
-                           data={"config": config, "configuration_state": (saved.data or {}).get("configuration_state", "applied")})
+    result = saved.data or {}
+    config.update(result.get("runtime_config", {}))
+    return MessageResponse(
+        success=True,
+        message=saved.message,
+        data={"config": config, "configuration_state": result.get("configuration_state", "applied")},
+    )
 
 
 @router.get("/config/all")

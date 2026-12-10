@@ -130,6 +130,7 @@ const {
                 :value="fieldValue(field)"
                 :min="field.min"
                 :max="field.max"
+                :step="field.step"
                 :placeholder="field.secret ? '留空保持当前值' : undefined"
                 :autocomplete="field.secret ? 'new-password' : 'off'"
                 @input="setFieldValue(field, ($event.target as HTMLInputElement).value)"

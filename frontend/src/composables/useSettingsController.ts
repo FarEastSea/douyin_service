@@ -42,6 +42,7 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     kind: "text" | "number" | "boolean";
     min?: number;
     max?: number;
+    step?: number | "any";
   };
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value ?? null));
   const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
@@ -241,6 +242,9 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
   function resolveRuntimeField(key: string): ResolvedField | null {
     const spec = limits.value[key];
     if (!spec) return null;
+    const draftMinimum = allValues.value[spec.min_env_key]?.value;
+    const min = draftMinimum != null && String(draftMinimum).trim() !== "" &&
+      Number.isFinite(Number(draftMinimum)) ? Number(draftMinimum) : spec.min;
     return {
       source: "runtime",
       key,
@@ -249,7 +253,7 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
         spec.type === "bool"
           ? "修改后在下一次任务调用或调度周期生效。"
           : [
-              spec.min != null && spec.max != null ? String(spec.min) + "–" + String(spec.max) : "",
+              min != null && spec.max != null ? String(min) + "–" + String(spec.max) : "",
               spec.unit || "",
             ]
               .filter(Boolean)
@@ -257,8 +261,9 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
       secret: false,
       required: false,
       kind: spec.type === "bool" ? "boolean" : "number",
-      min: spec.min,
+      min,
       max: spec.max,
+      step: spec.type === "int" ? 1 : spec.type === "float" ? "any" : undefined,
     };
   }
   function fieldValue(field: ResolvedField) {
@@ -272,7 +277,7 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     if (field.secret) {
       secretValues.value[field.key] = String(value);
     } else if (field.source === "runtime") {
-      runtime.value[field.key] = field.kind === "number" ? Number(value) : value;
+      runtime.value[field.key] = field.kind === "number" && value !== "" ? Number(value) : value;
     } else {
       if (!allValues.value[field.key]) allValues.value[field.key] = { value: "" };
       allValues.value[field.key].value =
@@ -591,12 +596,16 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     const errors: Record<string, string> = {};
     for (const section of resolvedSections.value) {
       for (const field of section.fields) {
+        if (!fieldDirty(field)) continue;
         const value = fieldValue(field);
-        if (field.required && !field.secret && String(value ?? "").trim() === "")
+        const required = field.required || (field.source === "runtime" && field.kind === "number");
+        if (required && !field.secret && String(value ?? "").trim() === "")
           errors[field.key] = "请填写" + field.label;
         else if (field.kind === "number" && value !== "" && value != null) {
           const number = Number(value);
           if (!Number.isFinite(number)) errors[field.key] = "请输入有效数字";
+          else if (field.step === 1 && !Number.isInteger(number))
+            errors[field.key] = "请输入整数";
           else if (field.min != null && number < field.min)
             errors[field.key] = "不能小于 " + field.min;
           else if (field.max != null && number > field.max)
@@ -607,7 +616,14 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     fieldErrors.value = errors;
     return Object.keys(errors).length === 0;
   }
-  async function saveEnvBlock(snapshot: SaveSnapshot) {
+  function applySavedRuntime(snapshot: SaveSnapshot, savedConfig: Record<string, any>) {
+    for (const key of snapshot.runtimeKeys) {
+      const saved = savedConfig[key];
+      if (same(runtime.value[key], snapshot.runtime[key])) runtime.value[key] = clone(saved);
+      baselineRuntime.value[key] = clone(saved);
+    }
+  }
+  async function saveEnvBlock(snapshot: SaveSnapshot, includeRuntime = false) {
     const dirtyKeys = snapshot.envKeys;
     if (!dirtyKeys.length) return false;
     if (!resourceState.value.all.loaded) throw new Error("基础配置尚未成功读取");
@@ -616,10 +632,19 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
       const field = allFieldMap.value[key];
       values[key] = field?.secret ? snapshot.secrets[key].trim() : snapshot.envValues[key];
     }
-    if (dirtyKeys.some((key) => key === "DOWNLOAD_ROOT" || key.endsWith("_DOWNLOAD_SUBDIR"))) {
+    if (includeRuntime) {
+      if (!resourceState.value.runtime.loaded) throw new Error("运行配置尚未成功读取");
+      for (const key of snapshot.runtimeKeys) {
+        values[limits.value[key].env_key] = snapshot.runtime[key];
+      }
+    }
+    const paths = Object.fromEntries(
+      Object.entries(values).filter(([key]) => key === "DOWNLOAD_ROOT" || key.endsWith("_DOWNLOAD_SUBDIR")),
+    );
+    if (Object.keys(paths).length) {
       const preview = await api<any>("/config/all?preview=true", {
         method: "POST",
-        ...jsonBody({ values }),
+        ...jsonBody({ values: paths }),
       });
       assertSaved(preview);
       const counts = preview.data?.migrated_paths || {};
@@ -651,6 +676,10 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
           allValues.value[key].value = clone(saved);
       }
     }
+    if (includeRuntime) {
+      applySavedRuntime(snapshot, result.data.runtime_config);
+      await store.refreshStatus();
+    }
     return true;
   }
   async function saveRuntimeBlock(snapshot: SaveSnapshot) {
@@ -664,11 +693,7 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     });
     assertSaved(result);
     configurationFeedback.value = result.message || "运行配置已保存";
-    for (const key of dirtyKeys) {
-      const saved = result.data?.config?.[key] ?? snapshot.runtime[key];
-      if (same(runtime.value[key], snapshot.runtime[key])) runtime.value[key] = clone(saved);
-      baselineRuntime.value[key] = clone(saved);
-    }
+    applySavedRuntime(snapshot, result.data.config);
     await store.refreshStatus();
     return true;
   }
@@ -768,7 +793,13 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
           cancelled = true;
           return;
         }
-        if (error instanceof ApiError) Object.assign(fieldErrors.value, error.fieldErrors);
+        if (error instanceof ApiError) {
+          Object.assign(fieldErrors.value, error.fieldErrors);
+          for (const key of snapshot.runtimeKeys) {
+            const message = error.fieldErrors[limits.value[key]?.env_key];
+            if (message) fieldErrors.value[key] = message;
+          }
+        }
         errors.push(label + "：" + (error.message || "保存失败"));
       }
     };
@@ -776,8 +807,14 @@ export function useSettingsController(props: { mode: SettingsMode; section: stri
     else if (snapshot.pageId === "account-douyin")
       await run("抖音账号", () => saveDouyinBlock(snapshot));
     else {
-      await run("基础配置", () => saveEnvBlock(snapshot));
-      await run("运行配置", () => saveRuntimeBlock(snapshot));
+      const coupled = snapshot.runtimeKeys.some((key) =>
+        snapshot.envKeys.includes(limits.value[key]?.min_env_key),
+      );
+      if (coupled) await run("基础和运行配置", () => saveEnvBlock(snapshot, true));
+      else {
+        await run("基础配置", () => saveEnvBlock(snapshot));
+        await run("运行配置", () => saveRuntimeBlock(snapshot));
+      }
       if (snapshot.pageId === "account-x" || snapshot.platformId)
         await run("平台凭据", () => saveCredentialBlock(snapshot));
     }

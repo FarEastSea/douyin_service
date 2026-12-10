@@ -5,51 +5,34 @@
 """
 
 import asyncio
+from math import isfinite
 from typing import Any, Dict, Optional
 
+from pydantic import ConfigDict, create_model
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.models.models import SystemConfig
 
 
 CONFIG_PREFIX = "runtime:"
 
-RUNTIME_CONFIG_ENV_KEYS = {
-    "auto_check_enabled": "AUTO_CHECK_ENABLED",
-    "douyin_story_enabled": "DOUYIN_STORY_ENABLED",
-    "subscription_check_interval": "DEFAULT_CHECK_INTERVAL",
-    "douyin_request_delay": "REQUEST_DELAY",
-    "douyin_risk_cooldown_seconds": "DOUYIN_RISK_COOLDOWN_SECONDS",
-    "douyin_risk_auto_retry": "DOUYIN_RISK_AUTO_RETRY",
-    "author_check_delay": "AUTHOR_CHECK_DELAY",
-    "download_timeout": "DOWNLOAD_TIMEOUT",
-    "download_retry_count": "DOWNLOAD_RETRY_COUNT",
-    "download_retry_delay": "DOWNLOAD_RETRY_DELAY",
-    "stuck_task_timeout": "STUCK_TASK_TIMEOUT",
-    "subscription_known_streak": "SUBSCRIPTION_KNOWN_STREAK",
-    "subscription_max_pages": "SUBSCRIPTION_MAX_PAGES",
-    "subscription_safe_lookback_pages": "SUBSCRIPTION_SAFE_LOOKBACK_PAGES",
-    "subscription_full_reconcile_interval": "SUBSCRIPTION_FULL_RECONCILE_INTERVAL",
-}
-
-
 RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     "auto_check_enabled": {
         "type": "bool",
-        "default_key": "AUTO_CHECK_ENABLED",
+        "env_key": "AUTO_CHECK_ENABLED",
         "label": "自动检查订阅",
     },
     "douyin_story_enabled": {
         "type": "bool",
-        "default_key": "DOUYIN_STORY_ENABLED",
+        "env_key": "DOUYIN_STORY_ENABLED",
         "label": "自动下载抖音日常",
     },
     "subscription_check_interval": {
         "type": "int",
-        "default_key": "DEFAULT_CHECK_INTERVAL",
+        "env_key": "DEFAULT_CHECK_INTERVAL",
         "min_key": "MIN_CHECK_INTERVAL",
         "max": 7 * 24 * 3600,
         "label": "订阅检查间隔",
@@ -57,7 +40,7 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "douyin_request_delay": {
         "type": "float",
-        "default_key": "REQUEST_DELAY",
+        "env_key": "REQUEST_DELAY",
         "min": 1.0,
         "max": 120.0,
         "label": "抖音接口最小请求间隔",
@@ -65,7 +48,7 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "douyin_risk_cooldown_seconds": {
         "type": "int",
-        "default_key": "DOUYIN_RISK_COOLDOWN_SECONDS",
+        "env_key": "DOUYIN_RISK_COOLDOWN_SECONDS",
         "min": 60,
         "max": 3600,
         "label": "抖音风控冷却时长",
@@ -73,12 +56,12 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "douyin_risk_auto_retry": {
         "type": "bool",
-        "default_key": "DOUYIN_RISK_AUTO_RETRY",
+        "env_key": "DOUYIN_RISK_AUTO_RETRY",
         "label": "风控冷却后自动恢复一次",
     },
     "author_check_delay": {
         "type": "float",
-        "default_key": "AUTHOR_CHECK_DELAY",
+        "env_key": "AUTHOR_CHECK_DELAY",
         "min": 5.0,
         "max": 600.0,
         "label": "作者之间检查间隔",
@@ -86,7 +69,7 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "download_timeout": {
         "type": "int",
-        "default_key": "DOWNLOAD_TIMEOUT",
+        "env_key": "DOWNLOAD_TIMEOUT",
         "min": 5,
         "max": 300,
         "label": "下载请求超时",
@@ -94,14 +77,14 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "download_retry_count": {
         "type": "int",
-        "default_key": "DOWNLOAD_RETRY_COUNT",
+        "env_key": "DOWNLOAD_RETRY_COUNT",
         "min": 0,
         "max": 10,
         "label": "下载重试次数",
     },
     "download_retry_delay": {
         "type": "int",
-        "default_key": "DOWNLOAD_RETRY_DELAY",
+        "env_key": "DOWNLOAD_RETRY_DELAY",
         "min": 0,
         "max": 300,
         "label": "下载重试延迟",
@@ -109,7 +92,7 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "stuck_task_timeout": {
         "type": "int",
-        "default_key": "STUCK_TASK_TIMEOUT",
+        "env_key": "STUCK_TASK_TIMEOUT",
         "min": 300,
         "max": 24 * 3600,
         "label": "卡住任务超时",
@@ -117,28 +100,28 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
     },
     "subscription_known_streak": {
         "type": "int",
-        "default_key": "SUBSCRIPTION_KNOWN_STREAK",
+        "env_key": "SUBSCRIPTION_KNOWN_STREAK",
         "min": 3,
         "max": 100,
         "label": "增量扫描连续已知作品停止数",
     },
     "subscription_max_pages": {
         "type": "int",
-        "default_key": "SUBSCRIPTION_MAX_PAGES",
+        "env_key": "SUBSCRIPTION_MAX_PAGES",
         "min": 1,
         "max": 500,
         "label": "增量扫描最大页数",
     },
     "subscription_safe_lookback_pages": {
         "type": "int",
-        "default_key": "SUBSCRIPTION_SAFE_LOOKBACK_PAGES",
+        "env_key": "SUBSCRIPTION_SAFE_LOOKBACK_PAGES",
         "min": 1,
         "max": 10,
         "label": "增量扫描安全回看页数",
     },
     "subscription_full_reconcile_interval": {
         "type": "int",
-        "default_key": "SUBSCRIPTION_FULL_RECONCILE_INTERVAL",
+        "env_key": "SUBSCRIPTION_FULL_RECONCILE_INTERVAL",
         "min": 24 * 3600,
         "max": 30 * 24 * 3600,
         "label": "作者全量对账间隔",
@@ -147,12 +130,22 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
 }
 
 
-def get_runtime_schema() -> Dict[str, Dict[str, Any]]:
-    current = settings.snapshot()
-    return {key: {**spec, "default": getattr(current, spec["default_key"]),
+RUNTIME_CONFIG_ENV_KEYS = {key: spec["env_key"] for key, spec in RUNTIME_CONFIG_SCHEMA.items()}
+_RUNTIME_TYPES = {"bool": bool, "int": int, "float": float}
+
+RuntimeConfigUpdate = create_model(
+    "RuntimeConfigUpdate",
+    __config__=ConfigDict(extra="forbid", allow_inf_nan=False),
+    **{key: (_RUNTIME_TYPES[spec["type"]] | None, None) for key, spec in RUNTIME_CONFIG_SCHEMA.items()},
+)
+
+
+def get_runtime_schema(current: Settings | None = None) -> Dict[str, Dict[str, Any]]:
+    if current is None:
+        current = settings.snapshot()
+    return {key: {**spec, "default": getattr(current, spec["env_key"]),
                   **({"min": getattr(current, spec["min_key"])} if "min_key" in spec else {})}
             for key, spec in RUNTIME_CONFIG_SCHEMA.items()}
-
 
 def get_runtime_defaults() -> Dict[str, Any]:
     return {key: spec["default"] for key, spec in get_runtime_schema().items()}
@@ -164,8 +157,7 @@ def _serialize(value: Any, value_type: str) -> str:
     return str(value)
 
 
-def _coerce_value(key: str, value: Any, *, strict: bool) -> Any:
-    spec = get_runtime_schema()[key]
+def coerce_runtime_value(value: Any, spec: dict, *, strict: bool) -> Any:
     value_type = spec["type"]
 
     try:
@@ -184,6 +176,8 @@ def _coerce_value(key: str, value: Any, *, strict: bool) -> Any:
             coerced = int(value)
         elif value_type == "float":
             coerced = float(value)
+            if not isfinite(coerced):
+                raise ValueError
         else:
             coerced = value
     except (TypeError, ValueError):
@@ -207,11 +201,11 @@ def _coerce_value(key: str, value: Any, *, strict: bool) -> Any:
 
 def normalize_runtime_config(values: Optional[Dict[str, Any]] = None, *, strict: bool = False) -> Dict[str, Any]:
     values = values or {}
-    normalized = get_runtime_defaults()
+    schema = get_runtime_schema()
+    normalized = {key: spec["default"] for key, spec in schema.items()}
     for key, value in values.items():
-        if key not in RUNTIME_CONFIG_SCHEMA or value is None:
-            continue
-        normalized[key] = _coerce_value(key, value, strict=strict)
+        if key in schema and value is not None:
+            normalized[key] = coerce_runtime_value(value, schema[key], strict=strict)
     return normalized
 
 
@@ -266,50 +260,21 @@ def get_runtime_config_sync(db: Optional[Session] = None) -> Dict[str, Any]:
         return get_cached_runtime_config()
 
 
-async def save_runtime_config(db: AsyncSession, updates: Dict[str, Any], *, commit: bool = True) -> Dict[str, Any]:
-    from app.core.config_transaction import configuration_session
-    async with configuration_session():
-        return await _save_runtime_config(db, updates, commit=commit)
-
-
-async def _save_runtime_config(db: AsyncSession, updates: Dict[str, Any], *, commit: bool) -> Dict[str, Any]:
-    allowed_updates = {
-        key: _coerce_value(key, value, strict=True)
-        for key, value in updates.items()
-        if key in RUNTIME_CONFIG_SCHEMA and value is not None
-    }
-
-    if not allowed_updates:
-        current = await get_runtime_config(db)
-        return current
-
+async def stage_runtime_config(db: AsyncSession, updates: Dict[str, Any]) -> Dict[str, str]:
+    """暂存已校验的运行配置，由设置中心统一提交数据库和配置文件。"""
     result = await db.execute(
-        select(SystemConfig).where(SystemConfig.key.in_([CONFIG_PREFIX + key for key in allowed_updates]))
+        select(SystemConfig).where(SystemConfig.key.in_([CONFIG_PREFIX + key for key in updates]))
     )
     existing = {row.key.removeprefix(CONFIG_PREFIX): row for row in result.scalars().all()}
 
-    for key, value in allowed_updates.items():
+    for key, value in updates.items():
         stored_value = _serialize(value, RUNTIME_CONFIG_SCHEMA[key]["type"])
         if key in existing:
             existing[key].value = stored_value
         else:
             db.add(SystemConfig(key=CONFIG_PREFIX + key, value=stored_value))
 
-    # 网页设置是运行配置的权威来源：数据库供当前进程立即读取，
-    # .env 供 Web/Celery 重启后继续使用同一组值。
-    try:
-        await db.flush()
-        environment_updates = {
-            RUNTIME_CONFIG_ENV_KEYS[key]: _serialize(value, RUNTIME_CONFIG_SCHEMA[key]["type"])
-            for key, value in allowed_updates.items()
-        }
-        if not commit:
-            return environment_updates
-        from app.core.config_transaction import commit_configuration
-        await commit_configuration(db, environment_updates)
-    except Exception:
-        await db.rollback()
-        raise
-
-    config = await get_runtime_config(db)
-    return config
+    return {
+        RUNTIME_CONFIG_ENV_KEYS[key]: _serialize(value, RUNTIME_CONFIG_SCHEMA[key]["type"])
+        for key, value in updates.items()
+    }
