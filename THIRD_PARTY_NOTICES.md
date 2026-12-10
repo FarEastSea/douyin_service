@@ -1,5 +1,13 @@
 # Third-party notices
 
+## Douyin mobile signature implementation
+
+The signing primitives under `app/services/vendor/douyin_mobile_signer/`
+come from [Ivan494/douyin-live-recorder](https://github.com/Ivan494/douyin-live-recorder/tree/64aaf0a3cb8ab59640ee13cbb395897c6921b84c/src/signer)
+at revision `64aaf0a3cb8ab59640ee13cbb395897c6921b84c`. The package retains the
+upstream MIT license and uses the application's existing `cryptography`
+dependency for AES.
+
 ## gallery-dl
 
 The application installs `gallery-dl==1.32.19` from

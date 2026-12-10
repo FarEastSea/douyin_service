@@ -53,6 +53,7 @@ from app.services.download_state_lock import prepare_work_batch_sync, lock_task_
 from app.services.media_deletion import stage_resume_handoff, retire_attempt_artifacts
 from app.services.douyin_account import get_request_context_sync
 from app.services.douyin_errors import DouyinRequestError
+from app.services.douyin_stories import DouyinStories, StoryRequestError
 from app.services.douyin_source import (
     DouyinSource,
     DouyinScanDeadlineExceeded,
@@ -442,7 +443,10 @@ def _queue_scanned_works(
         was_known = not created
         if work.is_excluded:
             continue
-        apply_work_payload(db, work, item, preserve_existing=not created)
+        apply_work_payload(
+            db, work, item, preserve_existing=not created,
+            source="douyin_story" if item.get("is_story") else "douyin_web",
+        )
         affected_author_ids.add(work.author_id)
         if created:
             persisted_works += 1
@@ -492,6 +496,117 @@ def _queue_scanned_works(
         "filtered_works": filtered_works,
         "celery_task_ids": celery_task_ids,
     }
+
+
+@celery_app.task(name="app.tasks.download_tasks.check_douyin_stories", soft_time_limit=1080, time_limit=1140)
+def check_douyin_stories(author_id: int | None = None):
+    """Check time-limited media independently of the ordinary work cadence."""
+    deadline = time.monotonic() + 17 * 60
+    db = get_sync_db()
+    token = uuid4().hex
+    acquired = False
+    checked = queued = warnings = 0
+    try:
+        runtime = get_runtime_config_sync(db)
+        if not runtime["douyin_story_enabled"] or (author_id is None and not runtime["auto_check_enabled"]):
+            return {"skipped": True, "reason": "disabled"}
+        if _deployment_in_progress() or redis_client.get_douyin_risk_state()["active"]:
+            return {"skipped": True, "reason": "paused"}
+        acquired = bool(redis_client.redis_client.set(SUBSCRIPTION_CHECK_LOCK_KEY, token, nx=True, ex=1200))
+        if not acquired:
+            return {"skipped": True, "reason": "subscription_in_progress"}
+        query = select(Author.id)
+        if author_id is None:
+            query = query.where(Author.is_subscribed.is_(True))
+        else:
+            query = query.where(Author.id == author_id)
+        author_ids = db.scalars(query.order_by(
+            Author.last_story_check_at.is_(None).desc(), Author.last_story_check_at.asc(), Author.id,
+        )).all()
+        if not author_ids:
+            return {"checked": 0, "queued": 0}
+        context = get_request_context_sync(db)
+        source = build_douyin_source(context.cookie, runtime_config=runtime, request_context=context)
+        with DouyinStories(context, delay=runtime["douyin_request_delay"], deadline=deadline) as stories:
+            for current_id in author_ids:
+                if _deployment_in_progress() or time.monotonic() >= deadline:
+                    break
+                if _author_is_being_deleted(current_id, "check_douyin_stories"):
+                    continue
+                author = db.get(Author, current_id, populate_existing=True)
+                if author is None or (author_id is None and not author.is_subscribed):
+                    continue
+                try:
+                    def known_ids(ids):
+                        return set(db.scalars(select(Work.aweme_id).where(
+                            Work.aweme_id.in_(ids), Work.is_story.is_(True),
+                        ))) if ids else set()
+
+                    scan = stories.list_active(author.sec_uid, known_ids=known_ids)
+                    payloads = [payload for item in scan.items.values()
+                                if (payload := source.normalize_story(item, author.sec_uid))]
+                    if _author_is_being_deleted(author.id, "check_douyin_stories:before_queue"):
+                        db.rollback()
+                        continue
+                    author = db.get(Author, current_id, populate_existing=True)
+                    if author is None or (author_id is None and not author.is_subscribed):
+                        continue
+                    if payloads:
+                        result = _queue_scanned_works(db, author, payloads)
+                        queued += result["file_tasks"]
+                    author.last_story_check_at = datetime.now()
+                    db.commit()
+                    checked += 1
+                    if scan.warning:
+                        warnings += 1
+                        redis_client.append_activity_log("warning", "task", f"日常列表未查完 · {author.nickname or author.id}", scan.warning)
+                    if len(payloads) < len(scan.items):
+                        warnings += 1
+                        redis_client.append_activity_log(
+                            "warning", "task", f"日常缺少下载地址 · {author.nickname or author.id}",
+                            f"{len(scan.items) - len(payloads)} 条日常未返回可用媒体地址",
+                        )
+                    if scan.stop:
+                        break
+                except StoryRequestError as error:
+                    author.last_story_check_at = datetime.now()
+                    db.commit()
+                    warnings += 1
+                    redis_client.append_activity_log("warning", "task", f"日常检查失败 · {author.nickname or author.id}", str(error))
+                    if error.stop:
+                        break
+                except DouyinScanDeadlineExceeded:
+                    break
+    except (StoryRequestError, DouyinRequestError) as error:
+        warnings += 1
+        message = str(error) if isinstance(error, StoryRequestError) else "请检查设置中的抖音账号状态"
+        redis_client.append_activity_log("warning", "task", "日常检查未启动", message)
+    finally:
+        if acquired:
+            _release_subscription_lock(token)
+        db.close()
+    redis_client.append_activity_log(
+        "warning" if warnings else "info", "task", "抖音日常检查结束",
+        f"已检查 {checked} 位作者，提交 {queued} 个文件任务，{warnings} 个提示",
+    )
+    return {"checked": checked, "queued": queued, "warnings": warnings}
+
+
+def _refresh_work_assets(work, author, source, context, runtime):
+    if not work.is_story:
+        return source.refresh_assets(work.aweme_id)
+    delay = runtime["douyin_request_delay"]
+    with DouyinStories(
+        context, delay=delay, deadline=time.monotonic() + max(35, 2 * delay + 30),
+    ) as stories:
+        scan = stories.list_active(author.sec_uid, target=work.aweme_id)
+    item = scan.items.get(work.aweme_id)
+    if item is None:
+        raise StoryRequestError(scan.warning or "该日常已过期或对当前账号不可见")
+    payload = source.normalize_story(item, author.sec_uid)
+    if payload is None:
+        raise StoryRequestError("抖音未返回该日常的可用媒体地址")
+    return payload
 
 
 def sync_author_profile(author: Author, source: DouyinSource) -> dict:
@@ -761,7 +876,7 @@ def _download_single_file_impl(
             # 仍有效而跳过后面的“过期 URL 刷新”，继续误下成 JPG。
             if not force_refresh and len(live_photo_urls) != len(image_urls):
                 try:
-                    fresh = source.refresh_assets(work.aweme_id)
+                    fresh = _refresh_work_assets(work, author, source, request_context, runtime_config)
                     refreshed_image_urls = payload_image_urls(fresh)
                     refreshed_live_photo_urls = payload_live_photo_urls(fresh)
                     if refreshed_image_urls:
@@ -804,7 +919,7 @@ def _download_single_file_impl(
             if force_refresh or probe_status in (403, 404, 410):
                 refresh_reason = "用户请求" if force_refresh else f"HTTP {probe_status}"
                 logger.info(f"任务 {task_id} - {refresh_reason}刷新下载链接中...")
-                fresh = source.refresh_assets(work.aweme_id)
+                fresh = _refresh_work_assets(work, author, source, request_context, runtime_config)
                 if work.work_type == "video":
                     apply_work_payload(db, work, fresh, preserve_existing=True)
                     refreshed_video_url = latest_video_url(fresh)
@@ -838,6 +953,10 @@ def _download_single_file_impl(
             # 已确认直链失效且刷新接口命中风控时，交给外层统一延期；不能继续
             # 使用已失效地址，否则会把可恢复的风控错误降级成普通 403 失败。
             raise
+        except StoryRequestError:
+            if force_refresh or probe_status in (403, 404, 410):
+                raise
+            logger.warning("任务 %s 暂时无法刷新日常媒体链接，继续使用已有地址", task_id)
         except Exception as e:
             logger.warning(f"任务 {task_id} - URL 有效性检测失败: {e}，使用原 URL 继续")
 

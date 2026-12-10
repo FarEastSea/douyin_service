@@ -109,6 +109,7 @@ class Settings(BaseModel):
     DEFAULT_CHECK_INTERVAL: int = 21600  # 默认检查间隔6小时
     MIN_CHECK_INTERVAL: int = 3600  # 最小检查间隔1小时
     AUTO_CHECK_ENABLED: bool = True
+    DOUYIN_STORY_ENABLED: bool = False
     SUBSCRIPTION_KNOWN_STREAK: int = 12  # 连续命中多少个已知作品后停止增量扫描
     SUBSCRIPTION_MAX_PAGES: int = 50  # 增量扫描安全上限，命中时失败关闭
     SUBSCRIPTION_SAFE_LOOKBACK_PAGES: int = 2  # 即使命中停止边界也至少回看这些页

@@ -148,6 +148,11 @@ class DouyinWebAdapter:
     def fetch_work(self, canonical_url: str) -> dict[str, Any]:
         return self._downloader.get_single_work(canonical_url)
 
+    def normalize_story(self, item: dict, sec_uid: str) -> dict[str, Any] | None:
+        payload = self._downloader.normalize_work_item(item, sec_uid)
+        media = payload["image_urls"] if payload["work_type"] == "images" else payload["video"]
+        return {**payload, "is_story": True} if media else None
+
     def refresh_assets(self, aweme_id: str) -> dict[str, Any]:
         if not str(aweme_id or "").strip():
             raise ValueError("刷新作品资源需要 aweme_id")

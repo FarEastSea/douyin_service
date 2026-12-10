@@ -82,6 +82,7 @@ ENV_FIELDS: List[EnvField] = [
     EnvField(key="DEFAULT_CHECK_INTERVAL", label="默认订阅检查间隔（秒）", group="订阅", default="21600"),
     EnvField(key="MIN_CHECK_INTERVAL", label="最小订阅检查间隔（秒）", group="订阅", default="3600"),
     EnvField(key="AUTO_CHECK_ENABLED", label="启用自动订阅检查", group="订阅", default="true"),
+    EnvField(key="DOUYIN_STORY_ENABLED", label="自动下载抖音日常", group="订阅", default="false"),
     EnvField(key="SUBSCRIPTION_KNOWN_STREAK", label="连续已知作品停止数", group="订阅", default="12", help="增量扫描连续命中这些非置顶已入库作品后停止"),
     EnvField(key="SUBSCRIPTION_MAX_PAGES", label="增量扫描最大页数", group="订阅", default="50", help="未找到安全停止边界时失败关闭，避免漏更"),
     EnvField(key="SUBSCRIPTION_SAFE_LOOKBACK_PAGES", label="增量扫描安全回看页数", group="订阅", default="2", help="即使已命中停止边界，也至少扫描这些最新页"),

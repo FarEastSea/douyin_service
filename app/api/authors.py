@@ -35,6 +35,7 @@ from app.tasks.download_tasks import (
     SUBSCRIPTION_CYCLE_STATE_KEY,
     TERMINAL_AUTHOR_ACCOUNT_STATUSES,
     build_author_account_status_marker,
+    check_douyin_stories,
     check_subscriptions,
     download_author_works,
     sync_author_profile,
@@ -1011,6 +1012,7 @@ async def check_author_updates(author_id: int, db: AsyncSession = Depends(get_as
     if await asyncio.to_thread(redis_client.is_author_deleting, author_id):
         raise HTTPException(status_code=409, detail="作者正在删除，请稍后刷新列表")
     
+    runtime = await get_runtime_config(db)
     # 触发后台检查任务（只下载新作品）
     celery_result = await asyncio.to_thread(
         download_author_works.delay,
@@ -1019,10 +1021,19 @@ async def check_author_updates(author_id: int, db: AsyncSession = Depends(get_as
         download_new_only=True,
     )
     
+    data = {"celery_task_id": celery_result.id}
+    message = "检查任务已提交"
+    if runtime["douyin_story_enabled"]:
+        try:
+            story_task = await asyncio.to_thread(check_douyin_stories.delay, author_id)
+            data["story_task_id"] = story_task.id
+            message = "作品和日常检查任务已提交"
+        except Exception:
+            message = "作品检查已提交，日常检查投递失败，请稍后重试"
     return MessageResponse(
         success=True,
-        message="检查任务已提交",
-        data={"celery_task_id": celery_result.id}
+        message=message,
+        data=data,
     )
 
 

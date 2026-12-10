@@ -65,6 +65,8 @@ def apply_work_payload(
 ) -> bool:
     """更新作品媒体与元数据；统计发生变化时追加一条历史快照。"""
     _apply_media(work, payload, preserve_existing=preserve_existing)
+    if payload.get("is_story") is True:
+        work.is_story = True
 
     try:
         create_time = int(payload.get("create_time") or 0)

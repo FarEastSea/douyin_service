@@ -65,6 +65,12 @@ export const downloadsPages: Record<string, SettingsPageDefinition> = {
         runtimeKeys: ["auto_check_enabled", "subscription_check_interval"],
       },
       {
+        title: "抖音日常",
+        description:
+          "开启后，每小时检查已订阅作者仍可观看的日常。请保持自动检查开启，并在抖音账号设置中保存用 App 扫码登录官网后的 Cookie。",
+        runtimeKeys: ["douyin_story_enabled"],
+      },
+      {
         title: "增量扫描",
         description: "在安全回看窗口内识别已知作品，减少无意义的历史翻页。",
         runtimeKeys: [

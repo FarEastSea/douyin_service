@@ -61,6 +61,7 @@ class Author(Base):
     check_interval = Column(Integer, default=21600)  # 检查间隔(秒)
     last_check_time = Column(DateTime)
     last_auto_update_at = Column(DateTime)
+    last_story_check_at = Column(DateTime)
     last_full_reconcile_at = Column(DateTime, server_default=func.now())
     last_aweme_id = Column(String(64))  # 上次最新作品ID
     
@@ -127,6 +128,7 @@ class Work(Base):
     
     title = Column(Text)  # 作品描述
     work_type = Column(String(16), nullable=False)  # 'video' 或 'images'
+    is_story = Column(Boolean, nullable=False, default=False, server_default=sql_text("false"))
     
     # 视频相关
     video_url = Column(Text)

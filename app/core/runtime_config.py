@@ -19,6 +19,7 @@ CONFIG_PREFIX = "runtime:"
 
 RUNTIME_CONFIG_ENV_KEYS = {
     "auto_check_enabled": "AUTO_CHECK_ENABLED",
+    "douyin_story_enabled": "DOUYIN_STORY_ENABLED",
     "subscription_check_interval": "DEFAULT_CHECK_INTERVAL",
     "douyin_request_delay": "REQUEST_DELAY",
     "douyin_risk_cooldown_seconds": "DOUYIN_RISK_COOLDOWN_SECONDS",
@@ -40,6 +41,11 @@ RUNTIME_CONFIG_SCHEMA: Dict[str, Dict[str, Any]] = {
         "type": "bool",
         "default_key": "AUTO_CHECK_ENABLED",
         "label": "自动检查订阅",
+    },
+    "douyin_story_enabled": {
+        "type": "bool",
+        "default_key": "DOUYIN_STORY_ENABLED",
+        "label": "自动下载抖音日常",
     },
     "subscription_check_interval": {
         "type": "int",

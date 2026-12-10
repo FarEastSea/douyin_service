@@ -83,6 +83,8 @@ def _create_index(
 
 
 ADD_COLUMN_MIGRATIONS = [
+    _add_column("dy_authors_last_story_check", "authors", "last_story_check_at", "ALTER TABLE authors ADD COLUMN last_story_check_at TIMESTAMP NULL"),
+    _add_column("dy_works_is_story", "works", "is_story", "ALTER TABLE works ADD COLUMN is_story BOOLEAN DEFAULT FALSE NOT NULL"),
     _add_column("0001_x_tasks_author", "x_download_tasks", "x_author_id", "ALTER TABLE x_download_tasks ADD COLUMN x_author_id INTEGER REFERENCES x_authors(id)"),
     _add_column("0002_x_authors_display_name", "x_authors", "display_name", "ALTER TABLE x_authors ADD COLUMN display_name VARCHAR(255)"),
     _add_column("0003_x_authors_avatar", "x_authors", "avatar_url", "ALTER TABLE x_authors ADD COLUMN avatar_url TEXT"),

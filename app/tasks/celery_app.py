@@ -72,6 +72,11 @@ celery_app.conf.update(
             "task": "app.tasks.download_tasks.check_subscriptions",
             "schedule": crontab(minute=0),
         },
+        "check-douyin-stories-hourly": {
+            "task": "app.tasks.download_tasks.check_douyin_stories",
+            "schedule": crontab(minute=20),
+            "options": {"expires": 45 * 60},
+        },
         "check-x-subscriptions-hourly": {
             "task": "app.tasks.x_download_tasks.check_x_subscriptions",
             "schedule": crontab(minute=30),
