@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import secrets
+import time
 from typing import Callable, TypeVar
 
 from fastapi import Request
@@ -16,6 +19,9 @@ from app.core.env_config import parse_cors_origins, read_env_file
 
 
 AUTH_COOKIE_NAME = "douyin_admin_media"
+MEDIA_COOKIE_TTL_SECONDS = 12 * 3600
+_MEDIA_COOKIE_VERSION = "v1"
+_MEDIA_COOKIE_PURPOSE = "media_read"
 _PUBLIC_PAGE_PATHS = {"/", "/legacy", "/docs", "/redoc", "/docs/oauth2-redirect"}
 _Endpoint = TypeVar("_Endpoint", bound=Callable)
 _MEDIA_COOKIE_ATTRIBUTE = "_allows_media_cookie"
@@ -72,6 +78,45 @@ def _tokens_equal(left: str, right: str) -> bool:
     return secrets.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
+def _sign_media_cookie(admin_token: str, *, expires_at: int, nonce: str) -> str:
+    payload = f"{_MEDIA_COOKIE_VERSION}.{_MEDIA_COOKIE_PURPOSE}.{expires_at}.{nonce}"
+    digest = hmac.new(
+        admin_token.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}.{digest}"
+
+
+def issue_media_cookie(admin_token: str, *, now: int | None = None, ttl_seconds: int = MEDIA_COOKIE_TTL_SECONDS) -> str:
+    """签发仅限只读媒体路由、带有效期的独立凭证，不复用原始 ADMIN_TOKEN。"""
+    current = int(time.time()) if now is None else int(now)
+    expires_at = current + max(60, int(ttl_seconds))
+    nonce = secrets.token_hex(12)
+    return _sign_media_cookie(admin_token, expires_at=expires_at, nonce=nonce)
+
+
+def verify_media_cookie(cookie_value: str, admin_token: str, *, now: int | None = None) -> bool:
+    """校验媒体 Cookie 的用途、签名与有效期；绝不接受原始 ADMIN_TOKEN。"""
+    if not cookie_value or not admin_token:
+        return False
+    parts = str(cookie_value).split(".")
+    if len(parts) != 5:
+        return False
+    version, purpose, expires_text, nonce, supplied_sig = parts
+    if version != _MEDIA_COOKIE_VERSION or purpose != _MEDIA_COOKIE_PURPOSE or not nonce:
+        return False
+    try:
+        expires_at = int(expires_text)
+    except ValueError:
+        return False
+    current = int(time.time()) if now is None else int(now)
+    if expires_at <= current:
+        return False
+    expected = _sign_media_cookie(admin_token, expires_at=expires_at, nonce=nonce).rsplit(".", 1)[1]
+    return secrets.compare_digest(supplied_sig.encode("utf-8"), expected.encode("utf-8"))
+
+
 def _is_public_page_or_asset(path: str) -> bool:
     return path in _PUBLIC_PAGE_PATHS or path == "/static" or path.startswith("/static/")
 
@@ -108,17 +153,19 @@ class AdminAuthMiddleware(BaseHTTPMiddleware):
         supplied_token = _bearer_token(request)
         bearer_authenticated = bool(supplied_token) and _tokens_equal(supplied_token, admin_token)
         media_cookie = request.cookies.get(AUTH_COOKIE_NAME, "") if _is_media_request(request) else ""
-        media_authenticated = bool(media_cookie) and _tokens_equal(media_cookie, admin_token)
+        media_authenticated = bool(media_cookie) and verify_media_cookie(media_cookie, admin_token)
         if not bearer_authenticated and not media_authenticated:
             return _unauthorized("管理 Token 缺失或不正确", "ADMIN_TOKEN_INVALID")
 
         response = await call_next(request)
-        if bearer_authenticated and path != "/api/auth/logout" and request.cookies.get(AUTH_COOKIE_NAME) != admin_token:
-            # img/video/a 元素不能附加 Authorization；该 HttpOnly 严格同站
-            # Cookie 仅被上面的只读媒体路由接受，不可用于业务 API 或写操作。
+        existing_media_cookie = request.cookies.get(AUTH_COOKIE_NAME, "")
+        if bearer_authenticated and path != "/api/auth/logout" and not verify_media_cookie(existing_media_cookie, admin_token):
+            # img/video/a 元素不能附加 Authorization；签发独立、有时限、仅限只读媒体
+            # 路由的 HttpOnly 严格同站凭证，不把长期 ADMIN_TOKEN 写入 Cookie。
             response.set_cookie(
                 AUTH_COOKIE_NAME,
-                admin_token,
+                issue_media_cookie(admin_token),
+                max_age=MEDIA_COOKIE_TTL_SECONDS,
                 httponly=True,
                 secure=request.url.scheme == "https",
                 samesite="strict",

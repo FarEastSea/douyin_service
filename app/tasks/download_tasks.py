@@ -12,7 +12,7 @@ Celery 下载任务
 from celery import shared_task, current_task
 from celery.exceptions import SoftTimeLimitExceeded
 from datetime import datetime, timedelta
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 import time
@@ -51,7 +51,7 @@ from app.services.work_metadata import apply_work_payload
 from app.services.work_factory import ensure_work_sync
 from app.services.download_state_lock import prepare_work_batch_sync, lock_task_graph_sync, lock_works_sync
 from app.services.media_deletion import stage_resume_handoff, retire_attempt_artifacts
-from app.services.douyin_account import get_request_context_sync
+from app.services.douyin_account import get_active_douyin_risk_state_sync, get_request_context_sync
 from app.services.douyin_errors import DouyinRequestError
 from app.services.douyin_stories import DouyinStories, StoryRequestError
 from app.services.douyin_source import (
@@ -477,24 +477,21 @@ def _queue_scanned_works(
         recalc_author_counts_sync(db, db.get(Author, owner_id))
     db.commit()
 
-    celery_task_ids: list[str] = []
-    for task_id in task_ids:
-        try:
-            queued = download_single_file.delay(task_id)
-            celery_task_ids.append(queued.id)
-        except StaleDownloadAttempt:
-            continue
-        except Exception:
-            # 作品已持久化；投递失败由 fencing producer 及恢复任务兜底，报告不能丢掉本轮发现。
-            logger.exception("订阅新文件任务 %s 暂未投递，保留作品发现结果", task_id)
+    from app.services.download_lifecycle import dispatch_douyin_tasks
+    dispatch_stats = dispatch_douyin_tasks(
+        task_ids,
+        deferred_until={},
+        apply_fn=download_single_file.apply_async,
+    )
     db.commit()
     return {
         "persisted_works": persisted_works,
         "persisted_aweme_ids": persisted_aweme_ids,
         "restored_tasks": restored_tasks,
-        "file_tasks": len(task_ids),
+        "file_tasks": dispatch_stats["dispatched"] + dispatch_stats["deferred"],
         "filtered_works": filtered_works,
-        "celery_task_ids": celery_task_ids,
+        "missing_id": dispatch_stats["missing_id"],
+        "celery_task_ids": dispatch_stats["celery_task_ids"],
     }
 
 
@@ -519,7 +516,7 @@ def check_douyin_stories(self, author_id: int | None = None, *, force: bool = Fa
         runtime = get_runtime_config_sync(db)
         if not runtime["douyin_story_enabled"] or (not manual_check and not runtime["auto_check_enabled"]):
             return {"skipped": True, "reason": "disabled"}
-        if _deployment_in_progress() or redis_client.get_douyin_risk_state()["active"]:
+        if _deployment_in_progress() or get_active_douyin_risk_state_sync()["active"]:
             return {"skipped": True, "reason": "paused"}
         acquired = bool(redis_client.redis_client.set(SUBSCRIPTION_CHECK_LOCK_KEY, token, nx=True, ex=1200))
         if not acquired:
@@ -736,18 +733,54 @@ def download_single_file(
             db = get_sync_db()
             try:
                 task = lock_task_graph_sync(db, task_id)
-                if task and task.celery_task_id == self.request.id and task.status in {"pending", "downloading"}:
-                    task.status = "pending"
+                if not task or task.celery_task_id != self.request.id or task.status not in {"pending", "downloading"}:
+                    db.rollback()
+                    return {"success": False, "superseded": True}
+                effective_risk_retry = max(int(task.risk_retry_attempt or 0), int(risk_retry_attempt or 0))
+                effective_force_refresh = bool(task.force_refresh) or bool(force_refresh)
+                task.risk_retry_attempt = effective_risk_retry
+                task.force_refresh = effective_force_refresh
+                if task.pause_requested:
+                    task.status = "paused"
+                    task.pause_requested = False
+                    task.not_before = None
                     task.celery_task_id = None
                     task.started_at = None
-                    task.error_message = "CoordinationUnavailable: 共享下载协调暂不可用，等待自动恢复"
                     db.commit()
                     try:
-                        download_single_file.apply_async(args=[task_id], countdown=30)
+                        redis_client.invalidate_download_attempt(task_id, self.request.id)
                     except Exception:
-                        # 恢复检测会继续补投基础设施故障，不消耗业务失败次数。
                         pass
-                return {"success": False, "deferred": True, "retry_after": 30}
+                    return {"success": False, "paused": True}
+                task.status = "pending"
+                task.celery_task_id = None
+                task.started_at = None
+                now_dt = datetime.now()
+                if task.not_before is not None and task.not_before > now_dt:
+                    # 保留已有更长的业务延期时间，绝不缩短为 30 秒。
+                    countdown = max(30, int((task.not_before - now_dt).total_seconds()) + 1)
+                else:
+                    task.not_before = now_dt + timedelta(seconds=30)
+                    countdown = 30
+                task.error_message = "CoordinationUnavailable: 共享下载协调暂不可用，等待自动恢复"
+                db.commit()
+                try:
+                    redis_client.invalidate_download_attempt(task_id, self.request.id)
+                except Exception:
+                    logger.warning("协调异常清理旧执行键失败，继续续投: task_id=%s", task_id)
+                try:
+                    download_single_file.apply_async(
+                        args=[task_id],
+                        kwargs={
+                            "risk_retry_attempt": effective_risk_retry,
+                            "force_refresh": effective_force_refresh,
+                        },
+                        countdown=countdown,
+                        _allow_deferred=True,
+                    )
+                except Exception as requeue_exc:
+                    logger.warning("协调异常续投失败，等待恢复器补投: task_id=%s err=%s", task_id, type(requeue_exc).__name__)
+                return {"success": False, "deferred": True, "retry_after": countdown}
             finally:
                 db.close()
         error_msg = f"{type(e).__name__}: {str(e)[:300]}"
@@ -757,20 +790,32 @@ def download_single_file(
                 f"❌ 任务异常: task_id={task_id}", error_msg)
         except Exception:
             pass
-        # 尝试标记数据库中任务为 failed
+        # 尝试标记数据库中任务为 failed（先裁决暂停请求，避免顶层兜底覆盖已提交暂停）
         try:
             db = get_sync_db()
-            task_obj = lock_task_graph_sync(db, task_id)
+            task_obj = lock_task_graph_sync(db, task_id, refresh=True)
             if (task_obj and task_obj.status == "downloading"
                     and task_obj.celery_task_id == self.request.id):
-                task_obj.status = "failed"
-                task_obj.error_message = error_msg
-                task_obj.completed_at = datetime.now()
-                failed_work = db.get(Work, task_obj.work_id)
-                if failed_work:
-                    refresh_work_download_state_sync(db, failed_work)
-                    recalc_author_counts_sync(db, db.get(Author, failed_work.author_id))
-                db.commit()
+                if task_obj.pause_requested or redis_client.is_attempt_paused(task_id, self.request.id):
+                    task_obj.status = "paused"
+                    task_obj.pause_requested = False
+                    task_obj.not_before = None
+                    task_obj.celery_task_id = None
+                    task_obj.download_speed = 0
+                    db.commit()
+                    try:
+                        redis_client.invalidate_download_attempt(task_id, self.request.id)
+                    except Exception:
+                        pass
+                else:
+                    task_obj.status = "failed"
+                    task_obj.error_message = error_msg
+                    task_obj.completed_at = datetime.now()
+                    failed_work = db.get(Work, task_obj.work_id)
+                    if failed_work:
+                        refresh_work_download_state_sync(db, failed_work)
+                        recalc_author_counts_sync(db, db.get(Author, failed_work.author_id))
+                    db.commit()
             db.close()
         except Exception:
             pass
@@ -784,34 +829,97 @@ def _download_single_file_impl(
 ):
     """download_single_file 的实际实现"""
     work = author = None
+    publication = None
+    publication_marker = f"media-publication:{self_task.request.id}"
+    commit_attempted = False
+    file_path = None
     redis_client.append_activity_log("info", "task",
         f"⭐ download_single_file 启动", f"task_id={task_id}")
     db = get_sync_db()
     try:
         # 原子认领任务。队列消息被重复投递时，只有第一个进程能把 pending
         # 改为 downloading，其余消息直接结束，避免同一文件并发下载。
+        now_claim = datetime.now()
         claimed = db.execute(
             update(DownloadTask)
-            .where(DownloadTask.id == task_id, DownloadTask.status == "pending",
-                   DownloadTask.celery_task_id == self_task.request.id)
+            .where(
+                DownloadTask.id == task_id,
+                DownloadTask.status == "pending",
+                DownloadTask.pause_requested.is_(False),
+                or_(DownloadTask.not_before.is_(None), DownloadTask.not_before <= now_claim),
+                DownloadTask.celery_task_id == self_task.request.id,
+            )
             .values(
                 status="downloading",
+                not_before=None,
                 download_speed=0,
                 celery_task_id=self_task.request.id,
-                started_at=datetime.now(),
+                started_at=now_claim,
             )
         )
         if claimed.rowcount != 1:
             db.rollback()
-            current_status = db.execute(
-                select(DownloadTask.status).where(DownloadTask.id == task_id)
-            ).scalar_one_or_none()
-            if current_status is None:
+            row = db.execute(
+                select(
+                    DownloadTask.status, DownloadTask.not_before,
+                    DownloadTask.pause_requested, DownloadTask.celery_task_id,
+                    DownloadTask.risk_retry_attempt, DownloadTask.force_refresh,
+                )
+                .where(DownloadTask.id == task_id)
+            ).first()
+            if row is None:
                 logger.error(f"任务 {task_id} 不存在")
                 redis_client.append_activity_log("error", "task", f"任务不存在: task_id={task_id}")
                 return {"success": False, "error": "任务不存在"}
-            logger.info(f"任务 {task_id} 当前状态为 {current_status}，跳过重复队列消息")
-            return {"success": True, "skipped": True, "status": current_status}
+            if row.status == "pending" and row.not_before is not None and row.not_before > now_claim:
+                remaining = max(1, int((row.not_before - now_claim).total_seconds()) + 1)
+                effective_risk_retry = int(row.risk_retry_attempt or 0)
+                effective_force_refresh = bool(row.force_refresh)
+                # 仅由当前令牌持有者按剩余延时可靠续投；重复/旧令牌提前消息直接忽略，严禁覆盖持久化状态。
+                released = db.execute(
+                    update(DownloadTask)
+                    .where(
+                        DownloadTask.id == task_id,
+                        DownloadTask.status == "pending",
+                        DownloadTask.celery_task_id == self_task.request.id,
+                        DownloadTask.not_before > now_claim,
+                    )
+                    .values(celery_task_id=None)
+                )
+                if released.rowcount == 1:
+                    db.commit()
+                    try:
+                        redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+                    except Exception:
+                        logger.warning("提前延期消息清理旧执行键失败，继续按剩余时间续投: task_id=%s", task_id)
+                    rescheduled = False
+                    try:
+                        download_single_file.apply_async(
+                            args=[task_id],
+                            kwargs={"risk_retry_attempt": effective_risk_retry, "force_refresh": effective_force_refresh},
+                            countdown=remaining,
+                            _allow_deferred=True,
+                        )
+                        rescheduled = True
+                    except Exception as reschedule_exc:
+                        logger.warning("提前延期消息续投失败，等待恢复器到期后补投: task_id=%s err=%s", task_id, type(reschedule_exc).__name__)
+                else:
+                    rescheduled = False
+                    db.rollback()
+                if rescheduled:
+                    logger.info(f"任务 {task_id} 尚未到达延期时间 {row.not_before}，已安排剩余 {remaining}s 后重试")
+                return {
+                    "success": False,
+                    "deferred": True,
+                    "rescheduled": rescheduled,
+                    "retry_after": remaining,
+                    "status": row.status,
+                }
+            if row.status == "pending" and row.pause_requested:
+                logger.info(f"任务 {task_id} 已请求暂停，跳过执行")
+                return {"success": False, "paused": True, "status": row.status}
+            logger.info(f"任务 {task_id} 当前状态为 {row.status}，跳过重复队列消息")
+            return {"success": True, "skipped": True, "status": row.status}
         db.commit()
 
         bind_download_attempt(db, task_id, self_task.request.id)
@@ -823,6 +931,17 @@ def _download_single_file_impl(
             logger.error(f"任务 {task_id} 不存在")
             redis_client.append_activity_log("error", "task", f"任务不存在: task_id={task_id}")
             return {"success": False, "error": "任务不存在"}
+
+        # 以数据库持久化状态为权威：旧消息不能重置风控预算或丢弃强制刷新意图；
+        # 若消息携带了更高的风控计数或 force_refresh=True，立即回写持久化防止中途崩溃丢失。
+        persisted_risk_retry = int(task.risk_retry_attempt or 0)
+        incoming_risk_retry = int(risk_retry_attempt or 0)
+        risk_retry_attempt = max(persisted_risk_retry, incoming_risk_retry)
+        force_refresh = bool(task.force_refresh) or bool(force_refresh)
+        if risk_retry_attempt != persisted_risk_retry or force_refresh != bool(task.force_refresh):
+            task.risk_retry_attempt = risk_retry_attempt
+            task.force_refresh = force_refresh
+            db.commit()
 
         logger.info(f"开始下载任务 {task_id}")
         redis_client.append_activity_log("info", "task", f"开始下载任务 {task_id}", f"work_id={task.work_id}, file_index={task.file_index}, status={task.status}")
@@ -1008,9 +1127,9 @@ def _download_single_file_impl(
                     progress_db.close()
                 _last_db_commit[0] = now
         
-        # 定义暂停检查
+        # 定义暂停检查（仅采纳绑定当前执行令牌的暂停信号，避免旧暂停误伤新执行）
         def check_pause():
-            return (redis_client.is_task_paused(task_id)
+            return (redis_client.is_attempt_paused(task_id, self_task.request.id)
                     or redis_client.redis_client.get(f"douyin:attempt:{task_id}") != self_task.request.id)
         
         # 执行下载
@@ -1033,19 +1152,40 @@ def _download_single_file_impl(
         )
         assert_download_coordination()
         lock_download_attempt(db, task_id, self_task.request.id)
-        
-        if result.get("paused"):
+        # 在发布与完成提交之前持有同一任务行锁再做最终暂停裁决：
+        # 使用 populate_existing=True 刷新 ORM 实例，避免读到旧值或把 True->False 当作无变化漏写。
+        # 暂停先提交则保留临时文件并禁止发布；发布先提交则 pause 收到 409。
+        with db.no_autoflush:
+            task = db.execute(
+                select(DownloadTask)
+                .where(DownloadTask.id == task_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one()
+        pause_latched = bool(task.pause_requested) or bool(
+            redis_client.is_attempt_paused(task_id, self_task.request.id)
+        )
+
+        if result.get("paused") or pause_latched:
             task.status = "paused"
+            task.pause_requested = False
+            task.not_before = None
             task.download_speed = 0
-            task.temp_file_path = result.get("temp_path")
-            task.downloaded_bytes = result.get("downloaded_bytes", 0)
-            task.total_bytes = result.get("total_bytes", 0)
+            task.celery_task_id = None
+            task.temp_file_path = result.get("temp_path") or task.temp_file_path
+            task.downloaded_bytes = result.get("downloaded_bytes", task.downloaded_bytes or 0)
+            task.total_bytes = result.get("total_bytes", task.total_bytes or 0)
             db.commit()
+            try:
+                redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+            except Exception:
+                pass
             logger.info(f"任务 {task_id} 已暂停, 已下载: {task.downloaded_bytes}/{task.total_bytes}")
             return {"success": False, "paused": True}
 
         if result.get("filtered"):
             task.status = "skipped"
+            task.force_refresh = False
             task.download_speed = 0
             task.error_message = result.get("error") or "文件大小不符合归档规则"
             task.completed_at = datetime.now()
@@ -1063,18 +1203,26 @@ def _download_single_file_impl(
             return {"success": True, "skipped": True, "reason": task.error_message}
 
         if result.get("success"):
-            from app.services.download_publication import publish_media
-            publication = publish_media(db, task_id, self_task.request.id, result["temp_path"], file_path)
-            publication.__enter__()
-            try:
-                os.unlink(result["temp_path"] + ".json")
-            except FileNotFoundError:
-                pass
-            task.temp_file_path = None
-            write_metadata_sidecars(
+            from app.services.archive_rules import build_metadata_sidecars
+            from app.services.download_publication import publish_media, verify_publication_outcome
+            sidecar_specs = build_metadata_sidecars(
                 file_path, archive_rules, author, work, task.file_index,
             )
+            resume_desc = result["temp_path"] + ".json"
+            publication = publish_media(
+                db,
+                task_id,
+                self_task.request.id,
+                result["temp_path"],
+                file_path,
+                sidecars=sidecar_specs,
+                resume_descriptor=resume_desc,
+            )
+            publication_marker = publication.marker_key
+            publication.__enter__()
+            task.temp_file_path = None
             task.status = "completed"
+            task.force_refresh = False
             task.download_speed = 0
             task.completed_at = datetime.now()
             task.downloaded_bytes = result["downloaded_bytes"]
@@ -1097,17 +1245,64 @@ def _download_single_file_impl(
             refresh_work_download_state_sync(db, work)
             recalc_author_counts_sync(db, author)
 
-            db.commit()
+            commit_attempted = True
+            try:
+                db.commit()
+            except Exception as commit_exc:
+                outcome = verify_publication_outcome(
+                    task_id, self_task.request.id, publication_marker,
+                    session_factory=get_sync_db,
+                )
+                if outcome is True:
+                    # 事务实际上已提交（例如 after_commit 抛错），严禁报失败或二次写坏状态。
+                    logger.warning(
+                        "任务 %s 提交后回调异常但已独立核验完成，保留已完成结果: %s",
+                        task_id, type(commit_exc).__name__,
+                    )
+                    try:
+                        publication.finish_committed()
+                    except Exception:
+                        logger.warning("提交后清理媒体发布清单待后台恢复: task_id=%s", task_id)
+                    publication = None
+                    try:
+                        redis_client.delete_progress(task_id, self_task.request.id)
+                    except Exception:
+                        pass
+                    return {
+                        "success": True,
+                        "file_path": file_path,
+                        "post_commit_warning": True,
+                    }
+                if outcome is None:
+                    # 提交结果暂无法确认：显式结束上下文（禁止 GC 误回滚），保留清单与标记。
+                    publication.finish_uncertain()
+                    publication = None
+                    return {
+                        "success": False,
+                        "uncertain": True,
+                        "error": "提交结果暂无法确认，已保留恢复清单",
+                    }
+                # 明确未提交：交给外层异常处理安全回滚并记录明确失败返回。
+                commit_attempted = False
+                raise
 
-            # 清理 Redis 进度
-            publication.__exit__(None, None, None)
+            # db.commit() 已成功：严格隔离所有提交后副作用，绝不让 Redis/日志异常把成功改为 superseded/failed。
+            try:
+                publication.finish_committed()
+            except Exception:
+                logger.warning("提交后结算媒体发布清单待后台恢复: task_id=%s", task_id)
             publication = None
-            redis_client.delete_progress(task_id, self_task.request.id)
-
-            logger.info(f"任务 {task_id} 下载成功: {task.file_name}, 大小: {result['total_bytes']} bytes")
-            redis_client.append_activity_log("info", "task",
-                f"下载成功: {task.file_name}",
-                f"task_id={task_id}, size={result['total_bytes']} bytes")
+            try:
+                redis_client.delete_progress(task_id, self_task.request.id)
+            except Exception:
+                logger.warning("提交后清理 Redis 进度失败（不影响已完成结果）: task_id=%s", task_id)
+            try:
+                logger.info(f"任务 {task_id} 下载成功: {task.file_name}, 大小: {result['total_bytes']} bytes")
+                redis_client.append_activity_log("info", "task",
+                    f"下载成功: {task.file_name}",
+                    f"task_id={task_id}, size={result['total_bytes']} bytes")
+            except Exception:
+                pass
             return {"success": True, "file_path": file_path}
         else:
             error_msg = result.get("error", "未知错误")
@@ -1145,16 +1340,74 @@ def _download_single_file_impl(
         retry_after = int(e.retry_after or runtime_config.get(
             "douyin_risk_cooldown_seconds", settings.DOUYIN_RISK_COOLDOWN_SECONDS
         )) + random.randint(3, 25)
-        task = db.execute(select(DownloadTask).where(DownloadTask.id == task_id)).scalar_one_or_none()
-        if task and e.code in {"argus_blocked", "rate_limited"} and auto_retry and risk_retry_attempt < 1:
+        task = db.execute(
+            select(DownloadTask)
+            .where(DownloadTask.id == task_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if task:
+            effective_risk_retry = max(int(task.risk_retry_attempt or 0), int(risk_retry_attempt or 0))
+            effective_force_refresh = bool(task.force_refresh) or bool(force_refresh)
+            task.risk_retry_attempt = effective_risk_retry
+            task.force_refresh = effective_force_refresh
+        else:
+            effective_risk_retry = int(risk_retry_attempt or 0)
+            effective_force_refresh = bool(force_refresh)
+        if task and (task.pause_requested or redis_client.is_attempt_paused(task_id, self_task.request.id)):
+            task.status = "paused"
+            task.pause_requested = False
+            task.not_before = None
+            task.celery_task_id = None
+            task.download_speed = 0
+            db.commit()
+            try:
+                redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+            except Exception:
+                pass
+            return {"success": False, "paused": True}
+        if task and e.code == "session_changed":
+            # 旧账号响应被拒绝：立即放回待下载以由新账号重取，不触发冷却延期也不消耗风控重试次数。
             task.status = "pending"
+            task.not_before = None
+            task.celery_task_id = None
+            task.started_at = None
+            task.error_message = None
+            db.commit()
+            try:
+                redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+            except Exception:
+                logger.warning("session_changed 清理旧执行键失败，继续重投: task_id=%s", task_id)
+            try:
+                download_single_file.apply_async(
+                    args=[task_id],
+                    kwargs={"risk_retry_attempt": effective_risk_retry, "force_refresh": effective_force_refresh},
+                )
+            except Exception as requeue_exc:
+                logger.warning("session_changed 重投失败，等待恢复器补投: task_id=%s err=%s", task_id, type(requeue_exc).__name__)
+            return {"success": False, "session_changed": True}
+        if task and e.code in {"argus_blocked", "rate_limited"} and auto_retry and effective_risk_retry < 1:
+            next_risk_retry = effective_risk_retry + 1
+            task.status = "pending"
+            task.celery_task_id = None
+            task.risk_retry_attempt = next_risk_retry
+            task.force_refresh = effective_force_refresh
+            task.not_before = datetime.now() + timedelta(seconds=retry_after)
             task.error_message = f"{e.user_message} 系统将在约 {retry_after} 秒后自动恢复一次。"
             db.commit()
-            queued = download_single_file.apply_async(
-                args=[task_id],
-                kwargs={"risk_retry_attempt": 1, "force_refresh": force_refresh},
-                countdown=retry_after,
-            )
+            try:
+                redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+            except Exception:
+                pass
+            try:
+                queued = download_single_file.apply_async(
+                    args=[task_id],
+                    kwargs={"risk_retry_attempt": next_risk_retry, "force_refresh": effective_force_refresh},
+                    countdown=retry_after,
+                    _allow_deferred=True,
+                )
+            except Exception as requeue_exc:
+                logger.warning("风控延期续投失败，已持久化状态等待恢复器补投: task_id=%s err=%s", task_id, type(requeue_exc).__name__)
             redis_client.append_activity_log(
                 "warning", "task", "下载任务因抖音风控延期",
                 f"task_id={task_id}, code={e.code}, retry_after={retry_after}",
@@ -1188,13 +1441,34 @@ def _download_single_file_impl(
             f"❌ 任务异常: task_id={task_id}",
             f"{type(e).__name__}: {str(e)[:200]}")
 
-        # 更新任务状态为失败
+        # 更新任务状态（先裁决暂停请求，避免普通异常覆盖已提交的暂停）
+        if publication is not None:
+            try:
+                publication.__exit__(type(e), e, e.__traceback__)
+            except Exception:
+                logger.exception("媒体发布回滚清理未完成，持久化清单将在恢复器重试 task_id=%s", task_id)
+            publication = None
         try:
             db.rollback()  # 先回滚可能存在的脏事务
             lock_download_attempt(db, task_id, self_task.request.id)
             task = db.execute(
-                select(DownloadTask).where(DownloadTask.id == task_id)
+                select(DownloadTask)
+                .where(DownloadTask.id == task_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             ).scalar_one_or_none()
+            if task and (task.pause_requested or redis_client.is_attempt_paused(task_id, self_task.request.id)):
+                task.status = "paused"
+                task.pause_requested = False
+                task.not_before = None
+                task.celery_task_id = None
+                task.download_speed = 0
+                db.commit()
+                try:
+                    redis_client.invalidate_download_attempt(task_id, self_task.request.id)
+                except Exception:
+                    pass
+                return {"success": False, "paused": True}
             if task:
                 task.status = "failed"
                 task.error_message = f"{type(e).__name__}: {str(e)[:200]}"
@@ -1203,6 +1477,9 @@ def _download_single_file_impl(
                 refresh_work_download_state_sync(db, work)
                 recalc_author_counts_sync(db, author)
                 db.commit()
+        except StaleDownloadAttempt:
+            db.rollback()
+            return {"success": False, "superseded": True}
         except Exception as db_error:
             logger.error(f"更新任务 {task_id} 失败状态时出错: {db_error}")
         _notify_event(
@@ -1212,6 +1489,7 @@ def _download_single_file_impl(
             level="error",
             dedupe_key=f"download-exception:{task_id}:{type(e).__name__}:{str(e)[:100]}",
         )
+        return {"success": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     finally:
         if 'publication' in locals() and publication is not None:
             try:
@@ -1229,7 +1507,7 @@ def refresh_retry_failed_downloads():
     """在 Worker 内批量重置失败任务并强制刷新链接，避免阻塞 Web 请求。"""
     db = get_sync_db()
     try:
-        total = 0
+        agg = {"dispatched": 0, "deferred": 0, "skipped_stale": 0, "failed": 0}
         last_id = 0
         while True:
             failed_tasks = db.execute(
@@ -1249,20 +1527,39 @@ def refresh_retry_failed_downloads():
                 DownloadTask.id.in_(task_ids), DownloadTask.status.in_(("failed", "cancelled")),
             ).order_by(DownloadTask.id).with_for_update().execution_options(populate_existing=True)).scalars().all()
             task_ids = [task.id for task in failed_tasks]
+            deferred_until_map = {}
+            old_tokens = {}
             for task in failed_tasks:
-                prepare_download_retry(task)
+                old_tokens[task.id] = task.celery_task_id
+                prepare_download_retry(task, reset_risk_retry=True, force_refresh=True)
+                deferred_until_map[task.id] = task.not_before
             db.commit()
 
             for task_id in task_ids:
-                redis_client.delete_progress(task_id)
-                download_single_file.apply_async(
-                    args=[task_id], kwargs={"force_refresh": True},
-                )
-            total += len(task_ids)
+                old_token = old_tokens.get(task_id)
+                if not old_token:
+                    # 无旧令牌时禁止在释放行锁后无条件删除进度，以免误删新执行进度。
+                    continue
+                try:
+                    redis_client.delete_progress(task_id, old_token)
+                except Exception:
+                    logger.warning("刷新重试前清理旧进度失败，继续投递: task_id=%s", task_id, exc_info=True)
+            from app.services.download_lifecycle import dispatch_douyin_tasks
+            dispatch_stats = dispatch_douyin_tasks(
+                task_ids,
+                force_refresh=True,
+                deferred_until=deferred_until_map,
+                apply_fn=download_single_file.apply_async,
+            )
+            for key in agg:
+                agg[key] += dispatch_stats[key]
+        total = agg["dispatched"] + agg["deferred"]
         redis_client.append_activity_log(
             "info", "task", f"已提交 {total} 个后台刷新重试任务",
+            f"dispatched={agg['dispatched']}, deferred={agg['deferred']}, "
+            f"skipped_stale={agg['skipped_stale']}, failed={agg['failed']}",
         )
-        return {"success": True, "count": total}
+        return {"success": True, "count": total, **agg}
     except Exception:
         db.rollback()
         logger.exception("批量刷新失败任务入队异常")
@@ -1392,6 +1689,7 @@ def download_author_works(self, author_id: int, start_index: int = 1,
         
         created_tasks = []
         reused_tasks = []
+        deferred_until_map = {}
         filtered_works = 0
         archive_rules = get_archive_rules_sync(db)
         archive_snapshot = serialize_archive_rules(archive_rules)
@@ -1429,8 +1727,10 @@ def download_author_works(self, author_id: int, start_index: int = 1,
                 )
                 if action == "created":
                     created_tasks.append(task.id)
+                    deferred_until_map[task.id] = task.not_before
                 elif action == "reused":
                     reused_tasks.append(task.id)
+                    deferred_until_map[task.id] = task.not_before
                 if action != "existing":
                     work.is_downloaded = False
             else:
@@ -1445,8 +1745,10 @@ def download_author_works(self, author_id: int, start_index: int = 1,
                     )
                     if action == "created":
                         created_tasks.append(task.id)
+                        deferred_until_map[task.id] = task.not_before
                     elif action == "reused":
                         reused_tasks.append(task.id)
+                        deferred_until_map[task.id] = task.not_before
                     if action != "existing":
                         work.is_downloaded = False
             
@@ -1469,17 +1771,25 @@ def download_author_works(self, author_id: int, start_index: int = 1,
         if _author_is_being_deleted(author_id, "download_author_works:before_dispatch"):
             return {"success": False, "deleted": True, "error": "作者正在删除"}
 
-        for tid in all_task_ids:
-            download_single_file.delay(tid)
+        from app.services.download_lifecycle import dispatch_douyin_tasks
+        dispatch_stats = dispatch_douyin_tasks(
+            all_task_ids,
+            deferred_until=deferred_until_map,
+            apply_fn=download_single_file.apply_async,
+        )
+        submitted_count = dispatch_stats["dispatched"] + dispatch_stats["deferred"]
         db.commit()
         
         logger.info(f"作者 {author.nickname}(ID:{author_id}) 作品处理完成: "
                      f"总作品 {len(work_list)}, 新建任务 {len(created_tasks)}, "
-                     f"重用任务 {len(reused_tasks)}, 规则过滤 {filtered_works}")
+                     f"重用任务 {len(reused_tasks)}, 规则过滤 {filtered_works}, "
+                     f"投递 {dispatch_stats}")
         redis_client.append_activity_log("info", "task",
             f"✅ 作品处理完成: {author.nickname}",
             f"总作品={len(work_list)}, 新建={len(created_tasks)}, 重用={len(reused_tasks)}, "
-            f"规则过滤={filtered_works}, 下载分发={len(all_task_ids)}")
+            f"规则过滤={filtered_works}, 下载分发={submitted_count}, "
+            f"延期={dispatch_stats['deferred']}, 跳过={dispatch_stats['skipped_stale']}, "
+            f"失败={dispatch_stats['failed']}")
         
         return {
             "success": True,
@@ -1487,7 +1797,8 @@ def download_author_works(self, author_id: int, start_index: int = 1,
             "created_tasks": len(created_tasks),
             "reused_tasks": len(reused_tasks),
             "filtered_works": filtered_works,
-            "task_ids": all_task_ids
+            "task_ids": all_task_ids,
+            **dispatch_stats,
         }
 
     except DouyinRequestError as e:
@@ -1498,6 +1809,12 @@ def download_author_works(self, author_id: int, start_index: int = 1,
             "douyin_risk_cooldown_seconds", settings.DOUYIN_RISK_COOLDOWN_SECONDS
         )) + random.randint(3, 25)
         author = db.execute(select(Author).where(Author.id == author_id)).scalar_one_or_none()
+        if e.code == "session_changed":
+            redis_client.append_activity_log(
+                "info", "task", "抖音账号已切换，跳过旧会话拉取结果",
+                f"author_id={author_id}",
+            )
+            return {"success": False, "session_changed": True, "error_code": e.code}
         if e.code in {"argus_blocked", "rate_limited"} and auto_retry and risk_retry_attempt < 1:
             if author:
                 author.last_error = f"{e.user_message} 系统将在约 {retry_after} 秒后自动恢复一次。"
@@ -1694,6 +2011,7 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
         stopped_for_rate_limit = False
         stopped_for_upstream = False
         stopped_for_deployment = False
+        stopped_for_session_change = False
         risk_author_id = None
         risk_error_code = None
         REQUEST_FAILURE_STOP_THRESHOLD = 3
@@ -1897,6 +2215,7 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
                         "new_works": queue_result["persisted_works"],
                         "file_tasks": queue_result["file_tasks"],
                         "restored_tasks": queue_result["restored_tasks"],
+                        "missing_id": queue_result.get("missing_id", 0),
                         "task_ids": queue_result["celery_task_ids"][:20],
                         "status": "new_works" if queue_result["persisted_works"] else "success",
                         "message": (
@@ -2044,6 +2363,16 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
                     if author_delay > 0:
                         _subscription_delay(author_delay, round_deadline)
                     continue
+
+                if isinstance(e, DouyinRequestError) and e.code == "session_changed":
+                    # 账号已切换：保留当前及未检查作者断点，不写作者失败、不推进检查时间、不发风控告警。
+                    stopped_for_session_change = True
+                    risk_author_id = author.id
+                    redis_client.append_activity_log(
+                        "info", "task", "抖音账号已切换，保留断点并停止本轮旧会话订阅检查",
+                        f"author_id={author.id}",
+                    )
+                    break
 
                 if isinstance(e, DouyinRequestError) and e.code in {
                     "account_isolated", "browser_identity_missing", "argus_blocked", "rate_limited",
@@ -2208,9 +2537,18 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
         if risk_author_id is not None and risk_author_id not in resume_author_ids:
             resume_author_ids.insert(0, risk_author_id)
         stopped_for_deployment = stopped_for_deployment or bool(resume_author_ids and _deployment_in_progress())
-        if stopped_for_timeout or stopped_for_rate_limit or stopped_for_upstream or stopped_for_deployment:
+        has_stop = (
+            stopped_for_timeout
+            or stopped_for_rate_limit
+            or stopped_for_upstream
+            or stopped_for_deployment
+            or stopped_for_session_change
+        )
+        if has_stop:
             if stopped_for_deployment:
                 deferred_reason = "发布维护暂停，已保留断点，维护结束后由下一次调度续检"
+            elif stopped_for_session_change:
+                deferred_reason = "抖音账号已切换，已保留断点，下一次调度将使用新账号续检"
             elif risk_error_code in {"account_isolated", "browser_identity_missing"}:
                 deferred_reason = "抖音账号请求上下文不可用，重新保存账号档案后优先续检"
             elif stopped_for_upstream:
@@ -2227,9 +2565,7 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
                     })
 
         round_checked = len(completed_author_ids)
-        remaining_count = len(resume_author_ids) if (
-            stopped_for_timeout or stopped_for_rate_limit or stopped_for_upstream or stopped_for_deployment
-        ) else 0
+        remaining_count = len(resume_author_ids) if has_stop else 0
         due_count = round_checked + remaining_count
         status_counts = {}
         for item in results:
@@ -2250,6 +2586,7 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
         report.remaining_authors = remaining_count
         report.status = (
             "paused" if stopped_for_deployment
+            else "partial_session_changed" if stopped_for_session_change
             else "partial_authentication" if risk_error_code in {"account_isolated", "browser_identity_missing"}
             else ("partial_upstream" if stopped_for_upstream
                   else ("partial_rate_limited" if stopped_for_rate_limit
@@ -2307,7 +2644,7 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
         }:
             auto_retry = bool(runtime_config.get("douyin_risk_auto_retry", settings.DOUYIN_RISK_AUTO_RETRY))
             if auto_retry and risk_retry_attempt < 1:
-                state = redis_client.get_douyin_risk_state()
+                state = get_active_douyin_risk_state_sync()
                 countdown = int(state.get("retry_after") or runtime_config.get(
                     "douyin_risk_cooldown_seconds", settings.DOUYIN_RISK_COOLDOWN_SECONDS
                 )) + random.randint(3, 25)
@@ -2376,6 +2713,20 @@ def check_subscriptions(self, force: bool = False, risk_retry_attempt: int = 0,
         db.close()
 
 
+def _is_recoverable_failed_task(task: DownloadTask, *, retry_limit: int, now_dt: datetime) -> bool:
+    """锁内与初筛统一使用相同的可恢复失败资格判定。"""
+    if task.status != "failed" or not task.error_message:
+        return False
+    if task.not_before is not None and task.not_before > now_dt:
+        return False
+    msg = task.error_message
+    if msg.startswith("CoordinationUnavailable:"):
+        return True
+    if msg.startswith("DatabaseError:") or msg.startswith("ResourceClosedError:"):
+        return (task.retry_count or 0) <= retry_limit
+    return False
+
+
 # 每轮恢复检测最多处理的任务数。积压很大时，排队超过超时阈值是常态；不设上限会在一轮里
 # 逐个加锁、提交并重新投递全部等待任务。剩余的任务由后续轮次（每 5 分钟）继续处理。
 RECOVERY_BATCH_LIMIT = 500
@@ -2407,14 +2758,20 @@ def detect_stuck_tasks():
         stuck_count = 0
         redispatch_ids = []
 
+        def _effective_last_updated(target_task, progress_payload) -> float:
+            if (
+                progress_payload
+                and target_task.celery_task_id
+                and progress_payload.get("attempt_id") == target_task.celery_task_id
+            ):
+                return float(progress_payload.get("last_updated", 0) or 0)
+            return target_task.started_at.timestamp() if target_task.started_at else 0.0
+
         for task in downloading_tasks:
             recovery_id = task.id
             try:
                 progress = redis_client.get_progress(task.id)
-                last_updated = progress.get("last_updated", 0) if progress else 0
-
-                if last_updated == 0 and task.started_at:
-                    last_updated = task.started_at.timestamp()
+                last_updated = _effective_last_updated(task, progress)
 
                 if now - last_updated > timeout:
                     task = lock_task_graph_sync(db, task.id)
@@ -2423,17 +2780,33 @@ def detect_stuck_tasks():
                     if task.status != "downloading":
                         db.rollback()
                         continue
+                    # 持有任务锁后按当前执行令牌重新计算超时，避免旧进度误杀刚接替的新执行。
                     progress = redis_client.get_progress(task.id)
-                    if progress and now - progress.get("last_updated", 0) <= timeout:
+                    locked_attempt = task.celery_task_id
+                    locked_last_updated = _effective_last_updated(task, progress)
+                    if now - locked_last_updated <= timeout:
                         db.rollback()
                         continue
-                    elapsed_min = int((now - last_updated) / 60)
+                    # 尊重已提交的暂停请求或绑定当前令牌的暂停信号，不得抹掉暂停并重投。
+                    if task.pause_requested or redis_client.is_attempt_paused(task.id, locked_attempt):
+                        task.status = "paused"
+                        task.pause_requested = False
+                        task.not_before = None
+                        task.download_speed = 0
+                        task.celery_task_id = None
+                        db.commit()
+                        if locked_attempt:
+                            redis_client.invalidate_download_attempt(task.id, locked_attempt)
+                        logger.info(f"任务 {task.id} 处于暂停请求状态，恢复器已收敛为 paused 并保留临时文件")
+                        continue
+                    elapsed_min = int((now - locked_last_updated) / 60)
                     task.retry_count = (task.retry_count or 0) + 1
-                    redis_client.invalidate_download_attempt(task.id, task.celery_task_id)
+                    redis_client.invalidate_download_attempt(task.id, locked_attempt)
                     retire_attempt_artifacts(db, task)
                     task.celery_task_id = None
                     task.download_speed = 0
-                    redis_client.resume_task(task.id)  # 清除暂停标记
+                    task.pause_requested = False
+                    task.not_before = None
                     stuck_count += 1
 
                     # 如果未超过最大重试次数，自动重试
@@ -2463,12 +2836,13 @@ def detect_stuck_tasks():
                 db.rollback()
                 logger.exception("任务 %s 恢复失败，继续处理其余任务", recovery_id)
 
-        # pending 任务不产生进度，原逻辑永远检测不到。超过同一超时阈值
-        # 仍未被认领就重新投递；原子认领可保证旧消息随后到达时不会重复下载。
+        # pending 任务不产生进度，超过阈值仍未被认领且已到期、无暂停请求时才重新投递。
         pending_cutoff = now_dt - timedelta(seconds=timeout)
         orphaned_pending = db.execute(
             select(DownloadTask).where(
                 DownloadTask.status == "pending",
+                DownloadTask.pause_requested.is_(False),
+                or_(DownloadTask.not_before.is_(None), DownloadTask.not_before <= now_dt),
                 DownloadTask.updated_at < pending_cutoff,
             ).order_by(DownloadTask.updated_at, DownloadTask.id).limit(RECOVERY_BATCH_LIMIT)
         ).scalars().all()
@@ -2478,9 +2852,16 @@ def detect_stuck_tasks():
                 task = lock_task_graph_sync(db, task.id)
                 if task is None:
                     continue
-                if task.status != "pending" or task.updated_at >= pending_cutoff:
+                if (
+                    task.status != "pending"
+                    or task.pause_requested
+                    or (task.not_before is not None and task.not_before > now_dt)
+                    or task.updated_at >= pending_cutoff
+                ):
                     db.rollback()
                     continue
+                task.not_before = None
+                task.celery_task_id = None
                 task.updated_at = now_dt
                 task.error_message = None
                 redispatch_ids.append(task.id)
@@ -2490,11 +2871,12 @@ def detect_stuck_tasks():
                 logger.exception("任务 %s 恢复失败，继续处理其余任务", recovery_id)
 
         # 连接池跨 fork 导致的失败属于基础设施瞬时故障，应在连接隔离后
-        # 自动恢复；业务错误、风控和无效 URL 不在此处盲目重试。
+        # 自动恢复；若仍存在未到期的业务延期 not_before，严禁提前清除或重投。
         recoverable_failed = db.execute(
             select(DownloadTask).where(
                 DownloadTask.status == "failed",
                 DownloadTask.error_message.isnot(None),
+                or_(DownloadTask.not_before.is_(None), DownloadTask.not_before <= now_dt),
                 (
                     ((DownloadTask.error_message.startswith("DatabaseError:")
                       | DownloadTask.error_message.startswith("ResourceClosedError:"))
@@ -2509,11 +2891,10 @@ def detect_stuck_tasks():
                 task = lock_task_graph_sync(db, task.id)
                 if task is None:
                     continue
-                if task.status != "failed":
+                if not _is_recoverable_failed_task(task, retry_limit=retry_limit, now_dt=now_dt):
                     db.rollback()
                     continue
-                prepare_download_retry(task)
-                redis_client.resume_task(task.id)
+                prepare_download_retry(task, preserve_future_not_before=True, reset_risk_retry=False)
                 task.updated_at = now_dt
                 redispatch_ids.append(task.id)
                 db.commit()
@@ -2567,17 +2948,27 @@ def resume_task(task_id: int):
         task_id: 任务ID
     """
     db = get_sync_db()
+    deferred_until_map = {}
     try:
         task = lock_task_graph_sync(db, task_id)
         if task is None or task.status != "paused":
             raise ValueError("只有暂停任务可以恢复")
         prepare_download_retry(task)
+        deferred_until_map[task.id] = task.not_before
         work = db.get(Work, task.work_id)
         refresh_work_download_state_sync(db, work)
         recalc_author_counts_sync(db, db.get(Author, work.author_id))
         db.commit()
     finally:
         db.close()
-    redis_client.resume_task(task_id)
-    return download_single_file.delay(task_id)
+    try:
+        redis_client.resume_task(task_id)
+    except Exception:
+        logger.warning("旧恢复入口清理 Redis 暂停标记失败，继续按数据库状态投递: task_id=%s", task_id, exc_info=True)
+    from app.services.download_lifecycle import dispatch_douyin_tasks
+    return dispatch_douyin_tasks(
+        [task_id],
+        deferred_until=deferred_until_map,
+        apply_fn=download_single_file.apply_async,
+    )
 

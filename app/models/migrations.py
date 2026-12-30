@@ -530,6 +530,10 @@ ADD_COLUMN_MIGRATIONS.extend(
         ("platform_media_assets", "media_index", "INTEGER DEFAULT 0"),
         ("platform_subscription_states", "estimated_total", "INTEGER"),
         ("platform_subscription_states", "blocked_code", "VARCHAR(64)"),
+        ("download_tasks", "pause_requested", "BOOLEAN DEFAULT FALSE NOT NULL"),
+        ("download_tasks", "not_before", "TIMESTAMP NULL"),
+        ("download_tasks", "risk_retry_attempt", "INTEGER DEFAULT 0 NOT NULL"),
+        ("download_tasks", "force_refresh", "BOOLEAN DEFAULT FALSE NOT NULL"),
     )
 )
 

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager, defer, selectinload
 from typing import List, Optional
 import asyncio
+from datetime import datetime
 import json
 import mimetypes
 import time
@@ -112,7 +113,8 @@ def _iter_preview_range(file_path: Path, start: int, end: int):
 
 
 async def _raise_if_douyin_cooling() -> None:
-    state = await asyncio.to_thread(redis_client.get_douyin_risk_state)
+    from app.services.douyin_account import get_active_douyin_risk_state_sync
+    state = await asyncio.to_thread(get_active_douyin_risk_state_sync)
     if state.get("active"):
         exc = DouyinCooldownError(
             retry_after=int(state.get("retry_after") or 1),
@@ -138,31 +140,48 @@ def _update_task_runtime(
             redis_client.delete_progress(task_id)
 
 
-_risk_retry_memo = {"at": 0.0, "value": 0}
+_risk_retry_memo = {"at": 0.0, "version": None, "value": 0}
 
 
 def _risk_retry_after() -> int:
-    """列表里每个风控类失败任务都要显示冷却剩余时间；一秒内只读一次 Redis，而不是每行一次。"""
+    """列表里每个风控类失败任务都要显示当前会话冷却剩余时间；按版本缓存一秒。"""
     now = time.monotonic()
-    if now - _risk_retry_memo["at"] > 1.0:
+    from app.services.douyin_account import get_active_context_version_sync
+    try:
+        active_version = get_active_context_version_sync()
+    except Exception:
+        return 0
+    if not active_version:
+        return 0
+    if active_version != _risk_retry_memo["version"] or now - _risk_retry_memo["at"] > 1.0:
         try:
-            _risk_retry_memo["value"] = int(redis_client.get_douyin_risk_state().get("retry_after") or 0)
+            _risk_retry_memo["value"] = int(
+                redis_client.get_douyin_risk_state(
+                    context_version=active_version, require_version=True,
+                ).get("retry_after") or 0
+            )
         except Exception:
             _risk_retry_memo["value"] = 0
+        _risk_retry_memo["version"] = active_version
         _risk_retry_memo["at"] = now
     return int(_risk_retry_memo["value"])
 
 
-def _dispatch_download_tasks(task_ids: List[int], *, force_refresh: bool = False) -> None:
-    """批量向 Celery 投递任务，避免阻塞 FastAPI 事件循环。"""
-    for task_id in task_ids:
-        try:
-            download_single_file.apply_async(
-                args=[task_id], kwargs={"force_refresh": force_refresh},
-            )
-        except StaleDownloadAttempt:
-            # 这个任务已被 Worker 认领或被取消；跳过它，不能让后面的任务都失去投递。
-            continue
+def _dispatch_download_tasks(
+    task_ids: List[int],
+    *,
+    force_refresh: bool = False,
+    deferred_until: Optional[dict[int, Optional[datetime]]] = None,
+) -> int:
+    """批量向 Celery 投递任务，返回实际成功投递/预约的数量。"""
+    from app.services.download_lifecycle import dispatch_douyin_tasks
+    stats = dispatch_douyin_tasks(
+        task_ids,
+        force_refresh=force_refresh,
+        deferred_until=deferred_until,
+        apply_fn=download_single_file.apply_async,
+    )
+    return stats["dispatched"] + stats["deferred"]
 
 
 def _build_task_preview_data(
@@ -223,6 +242,7 @@ def _serialize_download_task(
     task: DownloadTask,
     *,
     include_remote_preview: bool = True,
+    risk_retry_after: int | None = None,
 ) -> DownloadTaskResponse:
     """将任务 ORM 对象转换为包含预览字段的响应对象。"""
     work = task.work
@@ -255,7 +275,7 @@ def _serialize_download_task(
     item.error_category = error_meta["error_category"]
     item.error_action = error_meta["error_action"]
     if item.error_category == "risk_control":
-        item.retry_after = _risk_retry_after()
+        item.retry_after = _risk_retry_after() if risk_retry_after is None else int(risk_retry_after)
     return item
 
 
@@ -413,14 +433,17 @@ async def _handle_single_work(
 
     created_task_ids = []
     reused_task_ids = []
+    deferred_until_map: dict[int, Optional[datetime]] = {}
     if work.work_type == "video":
         task, action = await ensure_download_task_async(
             db, work.id, 0, archive_rule_snapshot=archive_snapshot,
         )
         if action == "created":
             created_task_ids.append(task.id)
+            deferred_until_map[task.id] = task.not_before
         elif action == "reused":
             reused_task_ids.append(task.id)
+            deferred_until_map[task.id] = task.not_before
         if action != "existing":
             work.is_downloaded = False
     else:
@@ -430,8 +453,10 @@ async def _handle_single_work(
             )
             if action == "created":
                 created_task_ids.append(task.id)
+                deferred_until_map[task.id] = task.not_before
             elif action == "reused":
                 reused_task_ids.append(task.id)
+                deferred_until_map[task.id] = task.not_before
             if action != "existing":
                 work.is_downloaded = False
 
@@ -441,14 +466,16 @@ async def _handle_single_work(
     await db.commit()
 
     all_task_ids = created_task_ids + reused_task_ids
-    await asyncio.to_thread(_dispatch_download_tasks, all_task_ids)
+    dispatched_count = await asyncio.to_thread(
+        _dispatch_download_tasks, all_task_ids, deferred_until=deferred_until_map,
+    )
 
     return BatchDownloadResponse(
         url_type="work",
         author_id=author.id,
         author_nickname=author.nickname,
         total_works=1,
-        created_tasks=len(all_task_ids),
+        created_tasks=dispatched_count,
         task_ids=all_task_ids,
     )
 
@@ -516,8 +543,15 @@ async def list_tasks(
     # 计算总页数
     pages = (total + page_size - 1) // page_size if total > 0 else 1
     
+    page_retry_after = 0
+    if tasks:
+        from app.services.douyin_account import get_active_douyin_risk_state_sync
+        page_risk = await asyncio.to_thread(get_active_douyin_risk_state_sync)
+        page_retry_after = int(page_risk.get("retry_after") or 0)
     items = [
-        _serialize_download_task(task, include_remote_preview=False)
+        _serialize_download_task(
+            task, include_remote_preview=False, risk_retry_after=page_retry_after,
+        )
         for task in tasks
     ]
     
@@ -685,9 +719,15 @@ async def pause_task(task_id: int, db: AsyncSession = Depends(get_async_db)):
 async def resume_task_api(task_id: int, db: AsyncSession = Depends(get_async_db)):
     """恢复暂停的任务"""
     try:
-        await operate_task(db, f"douyin:{task_id}", "resume")
+        result = await operate_task(db, f"douyin:{task_id}", "resume")
     except TaskOperationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if result and result.get("deferred"):
+        return MessageResponse(
+            success=True,
+            message=f"任务已恢复，按原延期将在约 {result.get('retry_after', 0)} 秒后执行",
+            data=result,
+        )
     return MessageResponse(success=True, message="任务已恢复")
 
 
@@ -705,9 +745,15 @@ async def cancel_task(task_id: int, db: AsyncSession = Depends(get_async_db)):
 async def retry_task(task_id: int, db: AsyncSession = Depends(get_async_db)):
     """重试失败的任务"""
     try:
-        await operate_task(db, f"douyin:{task_id}", "retry")
+        result = await operate_task(db, f"douyin:{task_id}", "retry")
     except TaskOperationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if result and result.get("deferred"):
+        return MessageResponse(
+            success=True,
+            message=f"任务处于风控延期，已预约约 {result.get('retry_after', 0)} 秒后自动执行",
+            data=result,
+        )
     return MessageResponse(success=True, message="任务已重新提交")
 
 
@@ -728,9 +774,15 @@ async def force_retry_task(task_id: int, db: AsyncSession = Depends(get_async_db
     if task.status in {"pending", "downloading"}:
         raise HTTPException(status_code=409, detail="任务仍在执行或排队，请先取消，再重试；不能启动第二份下载")
     try:
-        await operate_task(db, f"douyin:{task_id}", "resume" if task.status == "paused" else "retry")
+        op_result = await operate_task(db, f"douyin:{task_id}", "resume" if task.status == "paused" else "retry")
     except TaskOperationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if op_result and op_result.get("deferred"):
+        return MessageResponse(
+            success=True,
+            message=f"任务处于风控延期，已预约约 {op_result.get('retry_after', 0)} 秒后自动执行",
+            data=op_result,
+        )
 
     return MessageResponse(success=True, message="任务已强制重新提交")
 
@@ -767,7 +819,8 @@ async def force_retry_all_downloading(db: AsyncSession = Depends(get_async_db)):
 @router.post("/retry-all-failed", response_model=MessageResponse)
 async def retry_all_failed_tasks(db: AsyncSession = Depends(get_async_db)):
     """一键重试所有失败的任务"""
-    state = await asyncio.to_thread(redis_client.get_douyin_risk_state)
+    from app.services.douyin_account import get_active_douyin_risk_state_sync
+    state = await asyncio.to_thread(get_active_douyin_risk_state_sync)
     if state.get("active"):
         return MessageResponse(
             success=True,
@@ -796,8 +849,10 @@ async def retry_all_failed_tasks(db: AsyncSession = Depends(get_async_db)):
 
     # 重置所有失败任务的状态
     count = 0
+    deferred_until_map: dict[int, Optional[datetime]] = {}
     for task in failed_tasks:
         prepare_download_retry(task)
+        deferred_until_map[task.id] = task.not_before
         count += 1
     owner_ids = set()
     for work_id in sorted({task.work_id for task in failed_tasks}):
@@ -810,14 +865,33 @@ async def retry_all_failed_tasks(db: AsyncSession = Depends(get_async_db)):
 
     await db.commit()
 
-    # 触发所有任务的下载
-    await asyncio.to_thread(_dispatch_download_tasks, [task.id for task in failed_tasks])
+    # 触发所有任务的下载（区分立即投递、未来预约、已失效与投递失败）。
+    from app.services.download_lifecycle import dispatch_douyin_tasks
+    dispatch_stats = await asyncio.to_thread(
+        dispatch_douyin_tasks,
+        [task.id for task in failed_tasks],
+        deferred_until=deferred_until_map,
+        apply_fn=download_single_file.apply_async,
+    )
+    submitted_count = dispatch_stats["dispatched"] + dispatch_stats["deferred"]
 
     remaining = max(0, total_failed - count)
     return MessageResponse(
         success=True,
-        message=f"已重新提交 {count} 个失败任务" + (f"，还有 {remaining} 个，请再次点击继续" if remaining else ""),
-        data={"count": count, "remaining": remaining}
+        message=f"已重新提交 {submitted_count} 个失败任务"
+        + (f"（其中预约延期 {dispatch_stats['deferred']} 个）" if dispatch_stats["deferred"] else "")
+        + (f"，跳过 {dispatch_stats['skipped_stale']} 个" if dispatch_stats["skipped_stale"] else "")
+        + (f"，投递失败 {dispatch_stats['failed']} 个" if dispatch_stats["failed"] else "")
+        + (f"，还有 {remaining} 个，请再次点击继续" if remaining else ""),
+        data={
+            "count": submitted_count,
+            "requested": count,
+            "dispatched": dispatch_stats["dispatched"],
+            "deferred": dispatch_stats["deferred"],
+            "skipped_stale": dispatch_stats["skipped_stale"],
+            "failed": dispatch_stats["failed"],
+            "remaining": remaining,
+        },
     )
 
 
@@ -899,25 +973,47 @@ async def batch_delete_tasks(
 
 @router.post("/pause-all", response_model=MessageResponse)
 async def pause_all_tasks(db: AsyncSession = Depends(get_async_db)):
-    """暂停所有正在下载和等待中的任务"""
-    task_ids = list((await db.execute(
-        select(DownloadTask.id).where(DownloadTask.status.in_(["downloading", "pending"]))
-    )).scalars().all())
+    """暂停所有正在下载和等待中的任务（锁定读取与更新，避免状态切换窗口漏判）。"""
+    rows = list((await db.execute(
+        select(DownloadTask.id, DownloadTask.status, DownloadTask.celery_task_id)
+        .where(DownloadTask.status.in_(["downloading", "pending"]))
+        .order_by(DownloadTask.id)
+        .with_for_update()
+    )).all())
 
-    if not task_ids:
+    if not rows:
         return MessageResponse(success=True, message="没有需要暂停的任务", data={"count": 0})
 
-    count = len(task_ids)
-    await asyncio.to_thread(_update_task_runtime, task_ids, pause=True)
-    # 条件更新：读取之后已被 Worker 认领为下载中的任务不会被写回“已暂停”，它们由暂停标记中止。
-    for start in range(0, count, BATCH_DELETE_SIZE):
+    downloading_tokens = [(row.id, row.celery_task_id) for row in rows if row.status == "downloading" and row.celery_task_id]
+    pending_tokens = [(row.id, row.celery_task_id) for row in rows if row.status == "pending" and row.celery_task_id]
+    downloading_ids = [row.id for row in rows if row.status == "downloading"]
+    pending_ids = [row.id for row in rows if row.status == "pending"]
+    count = len(rows)
+
+    for start in range(0, len(downloading_ids), BATCH_DELETE_SIZE):
+        chunk = downloading_ids[start:start + BATCH_DELETE_SIZE]
         await db.execute(
             update(DownloadTask)
-            .where(DownloadTask.id.in_(task_ids[start:start + BATCH_DELETE_SIZE]), DownloadTask.status == "pending")
-            .values(status="paused")
+            .where(DownloadTask.id.in_(chunk), DownloadTask.status == "downloading")
+            .values(pause_requested=True)
+        )
+    for start in range(0, len(pending_ids), BATCH_DELETE_SIZE):
+        chunk = pending_ids[start:start + BATCH_DELETE_SIZE]
+        await db.execute(
+            update(DownloadTask)
+            .where(DownloadTask.id.in_(chunk), DownloadTask.status == "pending")
+            # 批量暂停仅撤销当前预约令牌，不得清空仍有效的业务风控延期。
+            .values(status="paused", pause_requested=False, celery_task_id=None)
         )
 
     await db.commit()
+    try:
+        for tid, token in downloading_tokens:
+            await asyncio.to_thread(redis_client.pause_download_attempt, tid, token)
+        for tid, token in pending_tokens:
+            await asyncio.to_thread(redis_client.invalidate_download_attempt, tid, token)
+    except Exception:
+        pass
 
     return MessageResponse(
         success=True,
@@ -942,9 +1038,15 @@ async def refresh_retry_task(task_id: int, db: AsyncSession = Depends(get_async_
         raise HTTPException(status_code=400, detail=f"任务状态为 {task.status}，无需重试")
 
     try:
-        await operate_task(db, f"douyin:{task_id}", "refresh_retry")
+        result = await operate_task(db, f"douyin:{task_id}", "refresh_retry")
     except TaskOperationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if result and result.get("deferred"):
+        return MessageResponse(
+            success=True,
+            message=f"任务处于风控延期，已预约约 {result.get('retry_after', 0)} 秒后后台刷新链接并重试",
+            data=result,
+        )
     return MessageResponse(success=True, message="已提交后台刷新链接并重试")
 
 
@@ -969,32 +1071,66 @@ async def refresh_retry_all_failed(db: AsyncSession = Depends(get_async_db)):
 @router.post("/redispatch-pending", response_model=MessageResponse)
 async def redispatch_pending_tasks(db: AsyncSession = Depends(get_async_db)):
     """
-    重新分发所有 pending 状态的任务。
-    
-    用于 Worker 崩溃后恢复：
-    download_author_works 创建了 pending 任务并调用了 .delay()，
-    但 Worker 崩溃导致队列中的消息丢失或未消费。
-    此端点把所有 pending 任务重新投递到 Celery 队列。
+    重新分发已到期的 pending 状态任务（保留有意延迟和已请求暂停的任务）。
     """
-    pending_ids = list((await db.execute(
-        select(DownloadTask.id).where(DownloadTask.status == "pending").order_by(DownloadTask.id)
-    )).scalars().all())
+    now = datetime.now()
+    all_pending = list((await db.execute(
+        select(
+            DownloadTask.id,
+            DownloadTask.not_before,
+            DownloadTask.pause_requested,
+            DownloadTask.celery_task_id,
+        )
+        .where(DownloadTask.status == "pending")
+        .order_by(DownloadTask.id)
+    )).all())
 
+    if not all_pending:
+        return MessageResponse(
+            success=True,
+            message="没有待处理任务",
+            data={"count": 0, "skipped_deferred": 0},
+        )
+
+    pending_targets = [
+        (row.id, row.celery_task_id) for row in all_pending
+        if not row.pause_requested and (row.not_before is None or row.not_before <= now)
+    ]
+    pending_ids = [tid for tid, _ in pending_targets]
+    skipped_deferred = sum(
+        1 for row in all_pending
+        if not row.pause_requested and row.not_before is not None and row.not_before > now
+    )
     if not pending_ids:
-        return MessageResponse(success=True, message="没有待处理任务", data={"count": 0})
+        return MessageResponse(
+            success=True,
+            message="没有已到期可重新分发的任务",
+            data={"count": 0, "skipped_deferred": skipped_deferred},
+        )
 
-    count = len(pending_ids)
-    await asyncio.to_thread(_dispatch_download_tasks, pending_ids)
+    def _redispatch_cas():
+        dispatched = 0
+        for tid, old_token in pending_targets:
+            try:
+                opts = {"_expected_token": old_token} if old_token is not None else {}
+                download_single_file.apply_async(args=[tid], **opts)
+                dispatched += 1
+            except StaleDownloadAttempt:
+                continue
+        return dispatched
+
+    requested_count = len(pending_ids)
+    actual_count = await asyncio.to_thread(_redispatch_cas)
 
     await asyncio.to_thread(
         redis_client.append_activity_log,
         "info", "api",
-        f"🔄 重新分发 {count} 个 pending 任务到队列",
-        f"task_ids={pending_ids[:20]}{'...' if count > 20 else ''}",
+        f"🔄 重新分发 {actual_count} 个 pending 任务到队列",
+        f"requested={requested_count}, dispatched={actual_count}, skipped_deferred={skipped_deferred}",
     )
 
     return MessageResponse(
         success=True,
-        message=f"已重新分发 {count} 个待处理任务",
-        data={"count": count}
+        message=f"已重新分发 {actual_count} 个待处理任务",
+        data={"count": actual_count, "requested": requested_count, "skipped_deferred": skipped_deferred}
     )

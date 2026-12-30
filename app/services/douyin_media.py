@@ -61,13 +61,7 @@ class RequestsDouyinMediaEngine:
         )
 
     def probe_status(self, url: str, *, timeout: int = 10) -> int:
-        response = self._downloader.session.head(
-            url, timeout=timeout, allow_redirects=True
-        )
-        try:
-            return int(response.status_code)
-        finally:
-            response.close()
+        return self._downloader.probe_media_status(url, timeout=timeout)
 
     def download(
         self,

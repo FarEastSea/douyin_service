@@ -1,6 +1,7 @@
 """Instagram 的有界投递、进程监督和分流调度。"""
 
 import json
+import logging
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -21,8 +22,69 @@ from app.services.instagram_runtime import budget_until, utcnow
 from app.services.platform_task_service import create_platform_task
 
 
+INSTAGRAM_CYCLE_CANCEL_REASON = "本次检查已取消，等待下个周期"
+INSTAGRAM_HISTORY_CANCEL_REASON = "历史任务已取消，补采已暂停"
+INSTAGRAM_CANCEL_DEFERRED_REASONS = frozenset({
+    INSTAGRAM_CYCLE_CANCEL_REASON,
+    INSTAGRAM_HISTORY_CANCEL_REASON,
+})
+
+
 def options_for(task):
     return json.loads(task.instagram_options or "{}")
+
+
+def subscription_task_eligible(db, task, *, state=None, author=None, auto_check=None) -> bool:
+    """统一判断关联订阅的 Instagram 任务是否仍拥有调度/唤醒归属。"""
+    state_id = options_for(task).get("state_id")
+    if not state_id:
+        linked = (
+            [state]
+            if state is not None
+            else list(
+                db.scalars(
+                    select(PlatformSubscriptionState).where(
+                        PlatformSubscriptionState.task_id == task.id
+                    )
+                )
+            )
+        )
+        if not linked:
+            return True
+        if auto_check is None:
+            auto_check = bool(get_runtime_config_sync(db).get("auto_check_enabled", True))
+        return any(
+            ls.enabled
+            and not ls.blocked_code
+            and ls.deferred_reason not in INSTAGRAM_CANCEL_DEFERRED_REASONS
+            and (
+                ls.manual
+                or (
+                    (author if (author is not None and len(linked) == 1) else db.get(PlatformAuthor, ls.author_id))
+                    is not None
+                    and (author if (author is not None and len(linked) == 1) else db.get(PlatformAuthor, ls.author_id)).is_subscribed
+                    and auto_check
+                )
+            )
+            for ls in linked
+        )
+    if state is None:
+        state = db.get(PlatformSubscriptionState, state_id)
+    if state is None:
+        return False
+    if state.task_id != task.id:
+        return False
+    if not state.enabled or state.blocked_code:
+        return False
+    if state.deferred_reason in INSTAGRAM_CANCEL_DEFERRED_REASONS:
+        return False
+    if state.manual:
+        return True
+    if author is None:
+        author = db.get(PlatformAuthor, state.author_id)
+    if auto_check is None:
+        auto_check = bool(get_runtime_config_sync(db).get("auto_check_enabled", True))
+    return bool(author and author.is_subscribed and auto_check)
 
 
 def due_job(task, now=None):
@@ -66,6 +128,50 @@ def stream_priority(state):
     )
 
 
+def _is_instagram_task_timed_out(
+    task,
+    *,
+    utc_now: datetime,
+    local_now: datetime,
+    timeout_minutes: int = 25,
+) -> bool:
+    """区分未领取的预约超时（UTC reserved_at/last_scheduled_at）与运行中心跳超时。"""
+    if task.status == "pending":
+        opts = options_for(task)
+        raw = opts.get("reserved_at") or opts.get("last_scheduled_at")
+        if raw:
+            try:
+                return datetime.fromisoformat(raw) < utc_now - timedelta(minutes=timeout_minutes)
+            except (TypeError, ValueError):
+                pass
+        return bool(task.created_at and task.created_at < utc_now - timedelta(minutes=timeout_minutes))
+    heartbeat = task.last_heartbeat_at or task.started_at
+    if heartbeat:
+        return heartbeat < local_now - timedelta(minutes=timeout_minutes)
+    return bool(task.created_at and task.created_at < utc_now - timedelta(minutes=timeout_minutes))
+
+
+def _lock_is_owned(lock) -> bool:
+    if not hasattr(lock, "owned"):
+        return True
+    try:
+        return bool(lock.owned())
+    except Exception:
+        logging.getLogger(__name__).warning("检查 Instagram 分发锁所有权失败，按失锁处理")
+        return False
+
+
+def _safe_release_lock(lock) -> None:
+    from redis.exceptions import LockError
+
+    try:
+        lock.release()
+    except LockError:
+        logging.getLogger(__name__).warning("释放 Instagram 分发锁时锁已失效或不再归属当前进程")
+    except Exception:
+        logging.getLogger(__name__).warning("释放 Instagram 分发锁异常，已忽略以避免覆盖返回结果")
+
+
 def dispatch_due(db):
     """单个分发锁、每分钟最多投递一项，不创建数百条排队消息。"""
     from app.core import redis_client
@@ -80,49 +186,91 @@ def dispatch_due(db):
         from app.services.subscription_records import cleanup_records
 
         cleanup_records(db)
-        now, current = utcnow(), settings.snapshot()
+        now, local_now, current = utcnow(), datetime.now(), settings.snapshot()
+        try:
+            from app.services.instagram_runner import recover_instagram_publications
+
+            ig_root = Path(current.INSTAGRAM_DOWNLOAD_DIR).expanduser().resolve()
+            recover_instagram_publications(root=ig_root, max_items=20, time_budget_seconds=5.0)
+        except Exception:
+            logging.getLogger(__name__).warning("Instagram 周期恢复执行异常，将在下个调度周期重试")
+        if not _lock_is_owned(lock):
+            db.rollback()
+            return {"dispatched": 0, "reason": "lock_lost"}
         auto_check = bool(get_runtime_config_sync(db).get("auto_check_enabled", True))
-        # 已登记但未开始的消息同样占用通道；故障回收只针对过期本项目任务。
+        # 已登记但未开始的消息同样占用通道；故障回收必须在锁内复核状态、令牌和最新时间基准。
         inflight = list(
-            db.scalars(
-                select(PlatformDownloadTask).where(
+            db.execute(
+                select(PlatformDownloadTask.id, PlatformDownloadTask.celery_task_id, PlatformDownloadTask.status,
+                       PlatformDownloadTask.last_heartbeat_at, PlatformDownloadTask.started_at,
+                       PlatformDownloadTask.created_at, PlatformDownloadTask.instagram_options)
+                .where(
                     PlatformDownloadTask.platform == "instagram",
                     PlatformDownloadTask.status.in_(("pending", "downloading")),
                     PlatformDownloadTask.celery_task_id.is_not(None),
                 )
             )
         )
-        for task in inflight:
-            heartbeat = task.last_heartbeat_at or task.started_at or task.created_at
-            # 数据库旧时间采用本项目既有本地时间字段。
-            if heartbeat and heartbeat < datetime.now() - timedelta(minutes=25):
-                # 不凭心跳杀进程或替换仍持有 Redis 所有权的执行。
-                if not redis_client.redis_client.exists("instagram:execution"):
-                    task.status, task.celery_task_id, task.phase = (
-                        "pending",
-                        None,
-                        "recovered",
-                    )
-                    for run in db.scalars(
-                        select(PlatformSubscriptionRun).where(
-                            PlatformSubscriptionRun.task_id == task.id,
-                            PlatformSubscriptionRun.status == "running",
-                        )
-                    ):
-                        run.status, run.message, run.finished_at = (
-                            "interrupted",
-                            "旧执行中断，将从持久断点恢复",
-                            now,
-                        )
-                else:
-                    return {"dispatched": 0}
-            else:
+        for row in inflight:
+            if not _is_instagram_task_timed_out(row, utc_now=now, local_now=local_now):
                 return {"dispatched": 0}
-        db.commit()
+            # 不凭心跳杀进程或替换仍持有 Redis 所有权的执行。
+            if redis_client.redis_client.exists("instagram:execution"):
+                return {"dispatched": 0}
+            locked_task = db.get(
+                PlatformDownloadTask, row.id,
+                with_for_update=True, populate_existing=True,
+            )
+            if (
+                locked_task is None
+                or locked_task.status not in ("pending", "downloading")
+                or locked_task.celery_task_id != row.celery_task_id
+            ):
+                db.rollback()
+                continue
+            if not _is_instagram_task_timed_out(
+                locked_task, utc_now=utcnow(), local_now=datetime.now(),
+            ):
+                db.rollback()
+                return {"dispatched": 0}
+            if not _lock_is_owned(lock):
+                db.rollback()
+                return {"dispatched": 0, "reason": "lock_lost"}
+            locked_task.status, locked_task.celery_task_id, locked_task.phase = (
+                "pending",
+                None,
+                "recovered",
+            )
+            for run in db.scalars(
+                select(PlatformSubscriptionRun).where(
+                    PlatformSubscriptionRun.task_id == locked_task.id,
+                    PlatformSubscriptionRun.status == "running",
+                )
+            ):
+                run.status, run.message, run.finished_at = (
+                    "interrupted",
+                    "旧执行中断，将从持久断点恢复",
+                    now,
+                )
+            db.commit()
+            if not _lock_is_owned(lock):
+                return {"dispatched": 0, "reason": "lock_lost"}
+            try:
+                from app.services.instagram_runner import recover_instagram_publications
+
+                ig_root = Path(settings.snapshot().INSTAGRAM_DOWNLOAD_DIR).expanduser().resolve()
+                recover_instagram_publications(root=ig_root, max_items=20, time_budget_seconds=5.0)
+            except Exception:
+                logging.getLogger(__name__).warning("Instagram 超时回收后恢复执行异常，将在下个调度周期重试")
+            if not _lock_is_owned(lock):
+                return {"dispatched": 0, "reason": "lock_lost"}
         # A fresh extractor must resolve the author and initialize pagination
         # before it can checkpoint. Do not repeatedly spend the first free slot
         # on that same setup. Each actual request still reserves its own slot.
         if until := budget_until(db, current, now, required=8):
+            if not _lock_is_owned(lock):
+                db.rollback()
+                return {"dispatched": 0, "reason": "lock_lost"}
             for state in db.scalars(
                 select(PlatformSubscriptionState)
                 .join(PlatformAuthor)
@@ -153,24 +301,10 @@ def dispatch_due(db):
             )
             if due_job(task, now)
         ]
-        eligible = []
-        for task in pending:
-            state_id = options_for(task).get("state_id")
-            state = db.get(PlatformSubscriptionState, state_id) if state_id else None
-            author = db.get(PlatformAuthor, state.author_id) if state else None
-            if (
-                not state_id
-                or state
-                and state.enabled
-                and not state.blocked_code
-                and (
-                    state.manual
-                    or author
-                    and author.is_subscribed
-                    and auto_check
-                )
-            ):
-                eligible.append(task)
+        eligible = [
+            task for task in pending
+            if subscription_task_eligible(db, task, auto_check=auto_check)
+        ]
         pending = eligible
         tests = [task for task in pending if task.source_type == "session"]
         account = db.get(InstagramAccountState, 1)
@@ -202,6 +336,9 @@ def dispatch_due(db):
                 stream.next_check_at = stream.last_success_at + timedelta(
                     seconds=interval_for(stream.content_kind)
                 )
+            if not _lock_is_owned(lock):
+                db.rollback()
+                return {"dispatched": 0, "reason": "lock_lost"}
             db.commit()
             states = list(
                 db.scalars(
@@ -225,46 +362,114 @@ def dispatch_due(db):
             states.sort(key=stream_priority)
         candidates = tests or sorted(pending, key=job_priority)
         first = candidates[0] if candidates else None
-        state = states[0] if states else None
-        if (
-            not tests
-            and state
-            and (first is None or stream_priority(state)[:2] < job_priority(first)[:2])
-        ):
-            existing = (
-                db.get(PlatformDownloadTask, state.task_id) if state.task_id else None
-            )
-            if existing and existing.status in {"pending", "downloading"}:
-                first = existing if due_job(existing, now) else first
-            else:
-                author = db.get(PlatformAuthor, state.author_id)
-                first = create_platform_task(
+        created_new_task = False
+        chosen_state_id = None
+        if not tests and states:
+            for candidate_state in states:
+                if first is not None and stream_priority(candidate_state)[:2] >= job_priority(first)[:2]:
+                    break
+                existing = (
+                    db.get(PlatformDownloadTask, candidate_state.task_id)
+                    if candidate_state.task_id
+                    else None
+                )
+                if existing and existing.status in {"pending", "downloading"}:
+                    if (
+                        existing.status == "pending"
+                        and existing.celery_task_id is None
+                        and due_job(existing, now)
+                        and subscription_task_eligible(db, existing, state=candidate_state, auto_check=auto_check)
+                    ):
+                        first = existing
+                        break
+                    continue
+                # 合法新检查周期启动：加锁刷新订阅，仅清除单周期取消原因（历史补采取消已置 enabled=False）。
+                locked_state = db.get(
+                    PlatformSubscriptionState, candidate_state.id,
+                    with_for_update=True, populate_existing=True,
+                )
+                if (
+                    locked_state is None
+                    or not locked_state.enabled
+                    or locked_state.blocked_code
+                    or locked_state.next_check_at > now
+                    or locked_state.deferred_reason == INSTAGRAM_HISTORY_CANCEL_REASON
+                ):
+                    db.rollback()
+                    continue
+                # 锁内复核当前 task_id：若并发调度器已创建活动/待处理任务，严禁重复创建第二个任务。
+                if locked_state.task_id:
+                    cur_existing = db.get(
+                        PlatformDownloadTask, locked_state.task_id,
+                        populate_existing=True,
+                    )
+                    if cur_existing and cur_existing.status in {"pending", "downloading"}:
+                        db.rollback()
+                        if (
+                            cur_existing.status == "pending"
+                            and cur_existing.celery_task_id is None
+                            and due_job(cur_existing, now)
+                            and subscription_task_eligible(db, cur_existing, state=locked_state, auto_check=auto_check)
+                        ):
+                            first = cur_existing
+                            break
+                        continue
+                author = db.get(PlatformAuthor, locked_state.author_id)
+                if not (locked_state.manual or (author and author.is_subscribed and auto_check)):
+                    db.rollback()
+                    continue
+                if not _lock_is_owned(lock):
+                    db.rollback()
+                    return {"dispatched": 0, "reason": "lock_lost"}
+                if locked_state.deferred_reason == INSTAGRAM_CYCLE_CANCEL_REASON:
+                    locked_state.deferred_reason = None
+                new_task = create_platform_task(
                     "instagram",
-                    f"scan-{author.external_user_id}-{state.id}",
+                    f"scan-{author.external_user_id}-{locked_state.id}",
                     author.profile_url,
                     "profile",
                 )
-                first.instagram_options = json.dumps(
+                new_task.instagram_options = json.dumps(
                     {
-                        "state_id": state.id,
-                        "kind": state.content_kind,
-                        "scan_mode": state.scan_mode,
+                        "state_id": locked_state.id,
+                        "kind": locked_state.content_kind,
+                        "scan_mode": locked_state.scan_mode,
                     }
                 )
-                db.add(first)
+                db.add(new_task)
                 db.flush()
-                state.task_id = first.id
+                locked_state.task_id = new_task.id
+                if not _lock_is_owned(lock):
+                    db.rollback()
+                    return {"dispatched": 0, "reason": "lock_lost"}
                 db.commit()
+                first = new_task
+                created_new_task = True
+                chosen_state_id = locked_state.id
+                break
         if first is None:
             return {"dispatched": 0}
-        options = options_for(first)
-        options["last_scheduled_at"] = now.isoformat()
-        first.instagram_options = json.dumps(options)
-        db.commit()
+        if not subscription_task_eligible(db, first, auto_check=auto_check):
+            if created_new_task and chosen_state_id is not None:
+                if not _lock_is_owned(lock):
+                    db.rollback()
+                    return {"dispatched": 0, "reason": "lock_lost"}
+                # 避免留下无法继续调度的孤立 pending 任务。
+                first.status = first.phase = "cancelled"
+                first.completed_at = datetime.now()
+                st = db.get(PlatformSubscriptionState, chosen_state_id)
+                if st and st.task_id == first.id:
+                    st.task_id = None
+                db.commit()
+            return {"dispatched": 0}
+        if not _lock_is_owned(lock):
+            db.rollback()
+            return {"dispatched": 0, "reason": "lock_lost"}
+        # last_scheduled_at 由 FencedPlatformTask._reserve_and_publish 在 CAS 预约事务内原子写入。
         download_platform_profile.delay(first.id)
         return {"dispatched": 1, "task_id": first.id}
     finally:
-        lock.release()
+        _safe_release_lock(lock)
 
 
 def execute_instagram_task(celery_task, db, task):

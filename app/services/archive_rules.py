@@ -253,13 +253,14 @@ def build_archive_file_path(
     return str(target)
 
 
-def write_metadata_sidecars(
+def build_metadata_sidecars(
     file_path: str,
     rules: dict[str, Any],
     author: Author,
     work: Work,
     file_index: int,
-) -> list[str]:
+) -> list[tuple[str, bytes]]:
+    """纯函数构造启用的 JSON/CSV 元数据侧车目标路径与字节内容，不直接写入磁盘。"""
     formats = rules.get("metadata_formats") or []
     if not formats:
         return []
@@ -282,16 +283,31 @@ def write_metadata_sidecars(
         "share_count": work.share_count,
         "play_count": work.play_count,
     }
-    written: list[str] = []
+    specs: list[tuple[str, bytes]] = []
     target = Path(file_path)
     for file_format in formats:
         sidecar = target.with_suffix(target.suffix + f".{file_format}")
+        if file_format == "json":
+            content = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        else:
+            content = metadata_csv_bytes(data)
+        specs.append((str(sidecar), content))
+    return specs
+
+
+def write_metadata_sidecars(
+    file_path: str,
+    rules: dict[str, Any],
+    author: Author,
+    work: Work,
+    file_index: int,
+) -> list[str]:
+    written: list[str] = []
+    for sidecar_raw, content in build_metadata_sidecars(file_path, rules, author, work, file_index):
+        sidecar = Path(sidecar_raw)
         temporary = sidecar.with_suffix(sidecar.suffix + ".tmp")
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        if file_format == "json":
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        else:
-            temporary.write_bytes(metadata_csv_bytes(data))
+        temporary.write_bytes(content)
         os.replace(temporary, sidecar)
         written.append(str(sidecar))
     return written

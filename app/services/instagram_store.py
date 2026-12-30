@@ -229,8 +229,16 @@ def ensure_work_task(db, work, root_task):
             .where(InstagramCollectionItem.work_id == work.id)
         )
         if collection:
-            task.source_url = f"https://www.instagram.com/stories/highlights/{collection.external_id}/"
-            task.instagram_options = json.dumps({"story_id": work.external_work_id[6:]})
+            locked_task = db.get(
+                PlatformDownloadTask, task.id,
+                with_for_update=True, populate_existing=True,
+            )
+            if locked_task is not None and locked_task.status != "cancelled":
+                locked_task.source_url = f"https://www.instagram.com/stories/highlights/{collection.external_id}/"
+                existing_opts = json.loads(locked_task.instagram_options or "{}")
+                existing_opts["story_id"] = work.external_work_id[6:]
+                locked_task.instagram_options = json.dumps(existing_opts)
+                task = locked_task
     return task
 
 

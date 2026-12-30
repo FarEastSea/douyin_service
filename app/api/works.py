@@ -49,9 +49,17 @@ def _clear_task_progress(task_ids: List[int]) -> None:
         redis_client.delete_progress(task_id)
 
 
-def _dispatch_download_tasks(task_ids: List[int]) -> None:
-    for task_id in task_ids:
-        download_single_file.delay(task_id)
+def _dispatch_download_tasks(
+    task_ids: List[int],
+    *,
+    deferred_until: dict | None = None,
+) -> dict[str, int]:
+    from app.services.download_lifecycle import dispatch_douyin_tasks
+    return dispatch_douyin_tasks(
+        task_ids,
+        deferred_until=deferred_until,
+        apply_fn=download_single_file.apply_async,
+    )
 
 
 async def _load_work_with_tasks(db: AsyncSession, work_id: int) -> Work:
@@ -225,12 +233,14 @@ async def redownload_work(work_id: int, db: AsyncSession = Depends(get_async_db)
         needed_indices = list(range(count)) if count > 0 else [0]
 
     dispatch_ids: List[int] = []
+    deferred_until_map = {}
     for idx in needed_indices:
         task, action = await ensure_download_task_async(
             db, work.id, idx, archive_rule_snapshot=archive_snapshot,
         )
         if action in {"created", "reused"}:
             dispatch_ids.append(task.id)
+            deferred_until_map[task.id] = task.not_before
         # Already running/pending/paused tasks retain their owner and are not reset.
 
     if dispatch_ids:
@@ -238,12 +248,15 @@ async def redownload_work(work_id: int, db: AsyncSession = Depends(get_async_db)
     await work_manager.recalc_author_counts(db, await db.get(Author, work.author_id))
     await db.commit()
 
-    await asyncio.to_thread(_dispatch_download_tasks, dispatch_ids)
+    stats = await asyncio.to_thread(
+        _dispatch_download_tasks, dispatch_ids, deferred_until=deferred_until_map,
+    )
+    submitted = stats["dispatched"] + stats["deferred"]
 
     return MessageResponse(
         success=True,
-        message=f"已提交 {len(dispatch_ids)} 个下载任务",
-        data={"dispatched": len(dispatch_ids)},
+        message=f"已提交 {submitted} 个下载任务",
+        data={"count": submitted, **stats},
     )
 
 
@@ -260,19 +273,24 @@ async def retry_work_failed(work_id: int, db: AsyncSession = Depends(get_async_d
         return MessageResponse(success=True, message="该作品没有失败任务", data={"count": 0})
 
     failed_task_ids = [task.id for task in failed_tasks]
+    deferred_until_map = {}
     await asyncio.to_thread(_clear_task_progress, failed_task_ids)
     for task in failed_tasks:
         from app.services.download_lifecycle import prepare_download_retry
         prepare_download_retry(task)
+        deferred_until_map[task.id] = task.not_before
     await work_manager.refresh_work_download_state(db, work)
     await work_manager.recalc_author_counts(db, await db.get(Author, work.author_id))
 
     await db.commit()
 
-    await asyncio.to_thread(_dispatch_download_tasks, failed_task_ids)
+    stats = await asyncio.to_thread(
+        _dispatch_download_tasks, failed_task_ids, deferred_until=deferred_until_map,
+    )
+    submitted = stats["dispatched"] + stats["deferred"]
 
     return MessageResponse(
         success=True,
-        message=f"已重新提交 {len(failed_tasks)} 个失败任务",
-        data={"count": len(failed_tasks)},
+        message=f"已重新提交 {submitted} 个失败任务",
+        data={"count": submitted, **stats},
     )

@@ -188,7 +188,7 @@ class DouyinWebAdapter:
             author_id,
             source_url,
             self._downloader.filepath,
-            self._downloader.session,
+            self._downloader.media_session,
             timeout=self._downloader.download_timeout,
         )
 
@@ -197,7 +197,7 @@ class DouyinWebAdapter:
             work_id,
             source_url,
             self._downloader.filepath,
-            self._downloader.session,
+            self._downloader.media_session,
             timeout=self._downloader.download_timeout,
         )
 

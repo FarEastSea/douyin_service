@@ -215,8 +215,9 @@ async def get_runtime_settings(db: AsyncSession = Depends(get_async_db)):
 
 @router.get("/system/douyin-risk-state")
 async def get_douyin_risk_state():
-    """供前端展示全局抖音风控冷却倒计时。"""
-    state = await asyncio.to_thread(redis_client.get_douyin_risk_state)
+    """供前端展示当前账号会话的抖音风控冷却倒计时。"""
+    from app.services.douyin_account import get_active_douyin_risk_state_sync
+    state = await asyncio.to_thread(get_active_douyin_risk_state_sync)
     normalized_error_type = state.get("error_type")
     if "uifid not found" in str(state.get("reason") or "").lower():
         normalized_error_type = "browser_identity_missing"

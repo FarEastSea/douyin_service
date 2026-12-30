@@ -123,15 +123,17 @@ async def _restore_douyin(db: AsyncSession, work_id: int, file_index: int | None
         indices = [file_index]
     snapshot = serialize_archive_rules(rules)
     dispatch = []
+    deferred_until_map = {}
     for index in indices:
         task, action = await ensure_download_task_async(db, work.id, index, archive_rule_snapshot=snapshot)
         if action in {"created", "reused"}:
             dispatch.append(task.id)
+            deferred_until_map[task.id] = task.not_before
     if dispatch:
         work.is_downloaded = False
     await work_manager.recalc_author_counts(db, await db.get(Author, work.author_id))
-    message = f"已提交 {len(dispatch)} 个下载任务" if dispatch else "已取消排除，没有需要新建的任务"
-    return message, dispatch
+    message = "已取消排除" if dispatch else "已取消排除，没有需要新建的任务"
+    return message, (dispatch, deferred_until_map)
 
 
 def _checked_archive(block: MediaRedownloadBlock) -> Path:
@@ -193,16 +195,16 @@ async def _restore_block(db: AsyncSession, block_id: int) -> str:
     return message
 
 
-async def _dispatch_douyin(task_ids: list[int]) -> bool:
+async def _dispatch_douyin(task_ids: list[int], deferred_until: dict | None = None) -> dict[str, int]:
+    from app.services.download_lifecycle import dispatch_douyin_tasks
     from app.tasks.download_tasks import download_single_file
 
-    try:
-        for task_id in task_ids:
-            await asyncio.to_thread(download_single_file.delay, task_id)
-        return True
-    except Exception:
-        logger.warning("排除项目已恢复，但下载任务投递失败", exc_info=True)
-        return False
+    return await asyncio.to_thread(
+        dispatch_douyin_tasks,
+        task_ids,
+        deferred_until=deferred_until,
+        apply_fn=download_single_file.apply_async,
+    )
 
 
 async def restore_exclusions(db: AsyncSession, keys: list[str]) -> dict:
@@ -210,14 +212,14 @@ async def restore_exclusions(db: AsyncSession, keys: list[str]) -> dict:
     succeeded, failed = [], []
     instagram_restored = False
     for key in dict.fromkeys(keys):
-        dispatch: list[int] = []
+        dispatch_info: tuple[list[int], dict] = ([], {})
         try:
             kind, _, rest = key.partition(":")
             if kind == "douyin-work":
-                message, dispatch = await _restore_douyin(db, int(rest), None)
+                message, dispatch_info = await _restore_douyin(db, int(rest), None)
             elif kind == "douyin-file":
                 work_id, _, index = rest.partition(":")
-                message, dispatch = await _restore_douyin(db, int(work_id), int(index))
+                message, dispatch_info = await _restore_douyin(db, int(work_id), int(index))
             elif kind == "block":
                 message = await _restore_block(db, int(rest))
                 instagram_restored = instagram_restored or "排入下载" in message
@@ -230,8 +232,18 @@ async def restore_exclusions(db: AsyncSession, keys: list[str]) -> dict:
                 logger.exception("恢复排除项目失败: %s", key)
             failed.append({"key": key, "message": str(exc) or type(exc).__name__})
             continue
-        if dispatch and not await _dispatch_douyin(dispatch):
-            message += "；下载任务投递失败，可在任务列表中重试"
+        task_ids, deferred_until_map = dispatch_info
+        if task_ids:
+            stats = await _dispatch_douyin(task_ids, deferred_until=deferred_until_map)
+            submitted = stats["dispatched"] + stats["deferred"]
+            parts = [f"已提交 {submitted} 个下载任务"]
+            if stats["deferred"]:
+                parts.append(f"其中预约延期 {stats['deferred']} 个")
+            if stats["skipped_stale"]:
+                parts.append(f"跳过 {stats['skipped_stale']} 个")
+            if stats["failed"]:
+                parts.append(f"投递失败 {stats['failed']} 个，可在任务列表中重试")
+            message = "；".join(parts)
         succeeded.append({"key": key, "message": message})
     if instagram_restored:
         from app.tasks.platform_download_tasks import dispatch_instagram

@@ -82,11 +82,19 @@ async def save_platform_cookie(db, platform: str, cookie: str) -> dict:
         from app.services.instagram_runtime import normalize_cookie
         from app.models.models import InstagramAccountState
         clean_cookie = normalize_cookie(clean_cookie)
-        state = await db.get(InstagramAccountState, 1)
+        state = await db.scalar(
+            select(InstagramAccountState)
+            .where(InstagramAccountState.id == 1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if state is None:
             state = InstagramAccountState(id=1)
             db.add(state)
         state.status, state.validated_fingerprint = "unchecked", None
+        state.validated_at = None
+        state.cooldown_until = None
+        state.risk_count = 0
         state.last_error = "会话已更新，请等待检测完成"
     if not normalized or not clean_cookie:
         raise ValueError("平台和 Cookie 不能为空")

@@ -347,6 +347,34 @@ def get_all_progress() -> Dict[int, Dict[str, Any]]:
 
 # ============ 暂停/恢复机制 ============
 
+PAUSE_ATTEMPT_KEY_PREFIX = "douyin:pause_attempt:"
+
+
+def pause_download_attempt(task_id: int, attempt_id: str | None, *, ttl_seconds: int = 7 * 24 * 3600) -> bool:
+    """绑定执行令牌写入暂停信号，避免延迟到达的旧暂停误伤新执行。"""
+    if not attempt_id:
+        return False
+    key = f"{PAUSE_ATTEMPT_KEY_PREFIX}{task_id}:{attempt_id}"
+    return bool(redis_client.eval("""
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
+        return 1
+    """, 2, f"douyin:attempt:{task_id}", key, str(attempt_id), str(int(ttl_seconds))))
+
+
+def is_attempt_paused(task_id: int, attempt_id: str | None) -> bool:
+    """仅检查绑定到指定执行令牌的暂停信号。"""
+    if not attempt_id:
+        return False
+    return bool(redis_client.get(f"{PAUSE_ATTEMPT_KEY_PREFIX}{task_id}:{attempt_id}"))
+
+
+def clear_attempt_pause(task_id: int, attempt_id: str | None) -> bool:
+    if not attempt_id:
+        return False
+    return bool(redis_client.delete(f"{PAUSE_ATTEMPT_KEY_PREFIX}{task_id}:{attempt_id}"))
+
+
 def pause_task(task_id: int) -> bool:
     """
     暂停任务
@@ -831,15 +859,23 @@ def _deserialize_x_task_state(raw_state: Dict[str, str]) -> Optional[Dict[str, A
     return result
 
 
-def set_douyin_risk_state(error_type: str, reason: str, cooldown_seconds: int) -> Dict[str, Any]:
+def set_douyin_risk_state(
+    error_type: str,
+    reason: str,
+    cooldown_seconds: int,
+    *,
+    context_version: str | None = None,
+) -> Dict[str, Any]:
     """记录跨 Web/Worker 进程共享的抖音接口冷却状态。"""
     ttl = max(0, int(cooldown_seconds))
-    payload = {
+    payload: Dict[str, Any] = {
         "active": True,
         "error_type": str(error_type or "argus_blocked"),
         "reason": str(reason or "")[:500],
         "last_seen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+    if context_version:
+        payload["context_version"] = str(context_version)
     serialized = json.dumps(payload, ensure_ascii=False)
     if ttl > 0:
         redis_client.setex(DOUYIN_RISK_STATE_KEY, ttl, serialized)
@@ -849,29 +885,81 @@ def set_douyin_risk_state(error_type: str, reason: str, cooldown_seconds: int) -
     return {**payload, "retry_after": ttl}
 
 
-def get_douyin_risk_state() -> Dict[str, Any]:
-    """返回当前风控状态及 Redis 剩余 TTL。"""
-    raw = redis_client.get(DOUYIN_RISK_STATE_KEY)
-    ttl = int(redis_client.ttl(DOUYIN_RISK_STATE_KEY)) if raw else -2
+def get_douyin_risk_state(
+    *,
+    context_version: str | None = None,
+    require_version: bool = False,
+) -> Dict[str, Any]:
+    """返回当前风控状态及 Redis 剩余 TTL；Lua 原子读取内容与 TTL，避免跨版本拼接。"""
+    if require_version and not context_version:
+        return {
+            "active": False, "error_type": None, "reason": None,
+            "last_seen_at": None, "retry_after": 0, "context_version": None,
+            "profile_missing": True,
+        }
+    result = redis_client.eval("""
+        local raw = redis.call('GET', KEYS[1])
+        if not raw then return {false, -2} end
+        return {raw, redis.call('TTL', KEYS[1])}
+    """, 1, DOUYIN_RISK_STATE_KEY)
+    raw = result[0] if isinstance(result, (list, tuple)) and len(result) >= 2 else None
+    ttl = int(result[1]) if isinstance(result, (list, tuple)) and len(result) >= 2 and result[1] is not None else -2
     if not raw or ttl == -2 or ttl == 0:
         return {
             "active": False, "error_type": None, "reason": None,
-            "last_seen_at": None, "retry_after": 0,
+            "last_seen_at": None, "retry_after": 0, "context_version": None,
         }
     try:
         payload = json.loads(raw)
     except (TypeError, ValueError):
         payload = {}
+    stored_version = payload.get("context_version")
+    if context_version and stored_version != context_version:
+        return {
+            "active": False, "error_type": None, "reason": None,
+            "last_seen_at": None, "retry_after": 0, "context_version": None,
+            "stale_version": stored_version,
+        }
     return {
         "active": True,
         "error_type": payload.get("error_type") or "argus_blocked",
         "reason": payload.get("reason"),
         "last_seen_at": payload.get("last_seen_at"),
         "retry_after": max(0, ttl),
+        "context_version": stored_version,
     }
 
 
-def clear_douyin_risk_state() -> bool:
+def clear_douyin_risk_state(
+    *,
+    expected_context_version: str | None = None,
+    exclude_context_version: str | None = None,
+) -> bool:
+    """原子清除指定旧版本（或遗留无版本）冷却状态，避免误删并发新会话冷却。"""
+    if expected_context_version is not None:
+        return bool(redis_client.eval("""
+            local raw = redis.call('GET', KEYS[1])
+            if not raw then return 0 end
+            local ok, state = pcall(cjson.decode, raw)
+            if ok and type(state) == 'table' then
+                if state.context_version == nil or state.context_version == cjson.null
+                   or state.context_version == '' or state.context_version == ARGV[1] then
+                    return redis.call('DEL', KEYS[1])
+                end
+                return 0
+            end
+            return redis.call('DEL', KEYS[1])
+        """, 1, DOUYIN_RISK_STATE_KEY, str(expected_context_version)))
+    if exclude_context_version:
+        return bool(redis_client.eval("""
+            local raw = redis.call('GET', KEYS[1])
+            if not raw then return 0 end
+            local ok, state = pcall(cjson.decode, raw)
+            if ok and type(state) == 'table' and state.context_version == ARGV[1] then
+                return 0
+            end
+            return redis.call('DEL', KEYS[1])
+        """, 1, DOUYIN_RISK_STATE_KEY, str(exclude_context_version)))
     return bool(redis_client.delete(DOUYIN_RISK_STATE_KEY))
 
 

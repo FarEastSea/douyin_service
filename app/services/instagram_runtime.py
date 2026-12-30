@@ -55,8 +55,13 @@ def utcnow():
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def account_state(db):
-    row = db.get(InstagramAccountState, 1)
+def account_state(db, *, for_update: bool = False, refresh: bool = False):
+    query = select(InstagramAccountState).where(InstagramAccountState.id == 1)
+    if for_update:
+        query = query.with_for_update()
+    if refresh:
+        query = query.execution_options(populate_existing=True)
+    row = db.scalar(query)
     if row is None:
         # 所有调用者持有 Instagram Redis 通道或配置锁；唯一主键兜底竞争。
         from sqlalchemy.exc import IntegrityError
@@ -67,8 +72,36 @@ def account_state(db):
                 db.add(row)
                 db.flush()
         except IntegrityError:
-            row = db.get(InstagramAccountState, 1)
+            row = db.scalar(query)
     return row
+
+
+def update_account_if_current(
+    db,
+    expected_fingerprint: str | None,
+    *,
+    last_error: str | None = None,
+    status: str | None = None,
+    clear_validation: bool = False,
+) -> bool:
+    """在独立、未开启事务的会话中加锁核对会话版本后才更新账号状态，绝不回滚调用方事务。"""
+    if db.in_transaction() or db.new or db.dirty or db.deleted:
+        raise RuntimeError("update_account_if_current 必须在未开启事务的独立会话中调用")
+    if not expected_fingerprint:
+        return False
+    row = account_state(db, for_update=True, refresh=True)
+    _, _, latest_fingerprint = connection(db)
+    if latest_fingerprint != expected_fingerprint:
+        db.rollback()
+        return False
+    if last_error is not None:
+        row.last_error = last_error
+    if status is not None:
+        row.status = status
+    if clear_validation:
+        row.validated_fingerprint = None
+    db.commit()
+    return True
 
 
 def normalize_cookie(raw):
@@ -134,15 +167,46 @@ def proxy_from_account_state(row):
 
 
 def connection(db):
-    cookie = get_platform_cookie_sync(db, "instagram", "INSTAGRAM_COOKIE")
-    if cookie:
+    from app.models.models import PlatformCredential
+    # 单条 SQL 语句（双标量子查询）同时读取凭据与固定代理密文，保证同一事务快照，
+    # 严禁分两次查询导致旧 Cookie 与新代理/新版本混配。
+    cred_sub = (
+        select(PlatformCredential.encrypted_cookie)
+        .where(PlatformCredential.platform == "instagram")
+        .scalar_subquery()
+    )
+    proxy_sub = (
+        select(InstagramAccountState.encrypted_proxy)
+        .where(InstagramAccountState.id == 1)
+        .scalar_subquery()
+    )
+    snapshot = db.execute(
+        select(
+            cred_sub.label("encrypted_cookie"),
+            proxy_sub.label("encrypted_proxy"),
+        )
+    ).first()
+    encrypted_cookie = snapshot.encrypted_cookie if snapshot else None
+    encrypted_proxy = snapshot.encrypted_proxy if snapshot else None
+    if encrypted_cookie:
+        raw_cookie = _decrypt(encrypted_cookie)
+        cookie_material = encrypted_cookie
+    else:
+        raw_cookie = getattr(settings.snapshot(), "INSTAGRAM_COOKIE", None)
+        cookie_material = None
+    cookie = None
+    if raw_cookie and str(raw_cookie).strip():
         # 首次启动值可能直接来自 .env，与网页保存值走同一规范化，无效值视为未配置。
         try:
-            cookie = normalize_cookie(cookie)
+            cookie = normalize_cookie(str(raw_cookie).strip())
         except ValueError:
             cookie = None
-    proxy = proxy_from_account_state(account_state(db))
-    fingerprint = sha256(f"{cookie or ''}\n{proxy}".encode()).hexdigest()
+    if cookie_material is None:
+        cookie_material = cookie or ""
+    proxy = _decrypt(encrypted_proxy) if encrypted_proxy else ""
+    # 使用密文作为会话版本材料：Fernet 随机 IV 使每次重存/A->B->A 产生唯一会话版本。
+    proxy_material = encrypted_proxy or ""
+    fingerprint = sha256(f"{cookie_material}\n{proxy_material}".encode()).hexdigest()
     return cookie, proxy, fingerprint
 
 
@@ -168,9 +232,22 @@ def validate_proxy(value):
 
 
 def set_proxy(db, value):
-    row = account_state(db)
-    row.encrypted_proxy = _encrypt(validate_proxy(value)) if value else None
+    from app.models.models import PlatformCredential
+    row = account_state(db, for_update=True, refresh=True)
+    if value:
+        row.encrypted_proxy = _encrypt(validate_proxy(value))
+    else:
+        row.encrypted_proxy = None
+        # 清空/重复保存空代理时重加密凭证，确保同样产生新的会话版本。
+        cred_row = db.scalar(
+            select(PlatformCredential).where(PlatformCredential.platform == "instagram")
+        )
+        if cred_row and cred_row.encrypted_cookie:
+            cred_row.encrypted_cookie = _encrypt(_decrypt(cred_row.encrypted_cookie))
     row.status, row.validated_fingerprint = "unchecked", None
+    row.validated_at = None
+    row.cooldown_until = None
+    row.risk_count = 0
     row.last_error = "出口已变更，请检测会话"
     db.commit()
 
@@ -187,18 +264,24 @@ def readiness(db):
         )
         or 0
     )
+    matches = row.validated_fingerprint == fingerprint
+    # 未验证的新会话若自身触发 429，validated_fingerprint 为空但 cooldown_until 属于当前会话；
+    # 切换账号/代理时会清空冷却，且旧指纹响应已被阻断。
+    cooldown_applies = matches or (
+        row.validated_fingerprint is None and row.status == "unchecked" and row.cooldown_until is not None
+    )
     return {
         "configured": bool(cookie),
         "proxy_configured": bool(proxy),
-        "status": row.status
-        if row.validated_fingerprint == fingerprint
-        else "unchecked",
-        "validated_at": row.validated_at,
-        "cooldown_until": row.cooldown_until,
-        "last_error": None
-        if row.status == "ready" and row.cooldown_until and row.cooldown_until <= now
-        else row.last_error,
-        "cooling": bool(row.cooldown_until and row.cooldown_until > now),
+        "status": row.status if matches else "unchecked",
+        "validated_at": row.validated_at if matches else None,
+        "cooldown_until": row.cooldown_until if cooldown_applies else None,
+        "last_error": (
+            None
+            if matches and row.status == "ready" and row.cooldown_until and row.cooldown_until <= now
+            else (row.last_error if matches or row.status == "unchecked" else None)
+        ),
+        "cooling": bool(cooldown_applies and row.cooldown_until and row.cooldown_until > now),
         "hourly_used": count(3600),
         "daily_used": count(86400),
         "enabled": settings.snapshot().INSTAGRAM_ENABLED,
@@ -248,39 +331,44 @@ def reserve_request(db, *, fingerprint, testing=False):
     )
     if row is None:
         row = account_state(db)
-    if not testing and not current.INSTAGRAM_ENABLED:
-        raise InstagramStop("disabled", "Instagram 采集尚未启用")
-    _, _, latest_fingerprint = connection(db)
-    if latest_fingerprint != fingerprint:
-        raise InstagramStop("session_changed", "会话或出口已变更，请检测新会话后继续")
-    if row.cooldown_until and row.cooldown_until > now:
-        raise InstagramStop("cooling", "账号正在保护性冷却", row.cooldown_until)
-    if not testing and (
-        row.status != "ready" or row.validated_fingerprint != fingerprint
-    ):
-        raise InstagramStop("auth_required", "请在 Instagram 账号设置中导入并检测会话")
-    if until := budget_until(db, current, now):
-        raise InstagramStop("waiting_budget", "接口预算耗尽，已保存进度", until)
-    if row.next_request_at and row.next_request_at > now:
-        wait = (row.next_request_at - now).total_seconds()
+    try:
+        if not testing and not current.INSTAGRAM_ENABLED:
+            raise InstagramStop("disabled", "Instagram 采集尚未启用")
+        _, _, latest_fingerprint = connection(db)
+        if latest_fingerprint != fingerprint:
+            raise InstagramStop("session_changed", "会话或出口已变更，请检测新会话后继续")
+        if row.cooldown_until and row.cooldown_until > now:
+            raise InstagramStop("cooling", "账号正在保护性冷却", row.cooldown_until)
+        if not testing and (
+            row.status != "ready" or row.validated_fingerprint != fingerprint
+        ):
+            raise InstagramStop("auth_required", "请在 Instagram 账号设置中导入并检测会话")
+        if until := budget_until(db, current, now):
+            raise InstagramStop("waiting_budget", "接口预算耗尽，已保存进度", until)
+        if row.next_request_at and row.next_request_at > now:
+            wait = (row.next_request_at - now).total_seconds()
+            db.rollback()
+            return wait
+        row.next_request_at = now + timedelta(
+            seconds=random.uniform(
+                current.INSTAGRAM_REQUEST_DELAY_MIN,
+                max(
+                    current.INSTAGRAM_REQUEST_DELAY_MIN, current.INSTAGRAM_REQUEST_DELAY_MAX
+                ),
+            )
+        )
+        db.add(InstagramRequest(requested_at=now))
+        db.execute(
+            delete(InstagramRequest).where(
+                InstagramRequest.requested_at < now - timedelta(days=2)
+            )
+        )
+        db.commit()
+        return 0
+    except BaseException:
+        # 任何提前退出/异常都必须立即释放 gate_db 上的账号行锁，避免跨 Session 自等待。
         db.rollback()
-        return wait
-    row.next_request_at = now + timedelta(
-        seconds=random.uniform(
-            current.INSTAGRAM_REQUEST_DELAY_MIN,
-            max(
-                current.INSTAGRAM_REQUEST_DELAY_MIN, current.INSTAGRAM_REQUEST_DELAY_MAX
-            ),
-        )
-    )
-    db.add(InstagramRequest(requested_at=now))
-    db.execute(
-        delete(InstagramRequest).where(
-            InstagramRequest.requested_at < now - timedelta(days=2)
-        )
-    )
-    db.commit()
-    return 0
+        raise
 
 
 def budget_until(db, current=None, now=None, *, required=1):
@@ -302,9 +390,16 @@ def budget_until(db, current=None, now=None, *, required=1):
     return max(boundaries) if boundaries else None
 
 
-def block_account(db, code, retry_after=None):
+def block_account(db, code, retry_after=None, *, expected_fingerprint=None):
     db.rollback()
-    row = account_state(db)
+    row = account_state(db, for_update=True, refresh=True)
+    _, _, latest_fingerprint = connection(db)
+    if expected_fingerprint is not None and latest_fingerprint != expected_fingerprint:
+        db.rollback()
+        raise InstagramStop(
+            "session_changed",
+            "会话或出口已变更，旧请求结果已忽略",
+        )
     if code == "rate_limited":
         row.risk_count += 1
         seconds = (3600, 21600, 86400)[min(row.risk_count - 1, 2)]

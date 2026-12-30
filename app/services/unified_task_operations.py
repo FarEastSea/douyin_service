@@ -99,6 +99,8 @@ async def _cancel_douyin(db: AsyncSession, task_id: int) -> None:
         raise TaskOperationError(f"任务状态为 {task.status}，无法取消")
     old_token = task.celery_task_id
     task.status = "cancelled"
+    task.pause_requested = False
+    task.not_before = None
     from app.services.media_deletion import retire_attempt_artifacts
     await db.run_sync(lambda session: retire_attempt_artifacts(session, task))
     task.celery_task_id = None
@@ -115,20 +117,54 @@ async def _cancel_douyin(db: AsyncSession, task_id: int) -> None:
 
 
 async def _retry_douyin(db: AsyncSession, task_id: int, *, force_refresh: bool = False,
-                        resume: bool = False) -> None:
+                        resume: bool = False) -> dict | None:
+    from app.services.download_lifecycle import StaleDownloadAttempt
     task = await _load_for_update(db, DownloadTask, task_id)
     if task.status not in (RETRYABLE_STATUSES | ({"paused"} if resume else set())):
         raise TaskOperationError(f"任务状态为 {task.status}，无需重试")
     await asyncio.to_thread(redis_client.resume_task, task.id)
     await asyncio.to_thread(redis_client.delete_progress, task.id)
-    prepare_download_retry(task)
+    now = datetime.now()
+    if resume and task.status == "paused":
+        prepare_download_retry(
+            task,
+            reset_risk_retry=False,
+            force_refresh=(True if force_refresh else None),
+        )
+    else:
+        prepare_download_retry(
+            task,
+            reset_risk_retry=True,
+            force_refresh=bool(force_refresh),
+        )
+    effective_force_refresh = bool(task.force_refresh)
+    effective_risk_retry = int(task.risk_retry_attempt or 0)
+    deferred_until = task.not_before if (task.not_before is not None and task.not_before > now) else None
     # failed/cancelled/paused → pending 均为未完成状态，不改变作品/作者完成计数。
     await db.commit()
+    apply_options: dict = {}
+    countdown: int | None = None
+    if deferred_until is not None:
+        countdown = max(1, int((deferred_until - now).total_seconds()) + 1)
+        apply_options = {"countdown": countdown, "_allow_deferred": True}
     try:
-        await asyncio.to_thread(download_single_file.apply_async, args=[task.id],
-                                kwargs={"force_refresh": force_refresh})
+        await asyncio.to_thread(
+            download_single_file.apply_async,
+            args=[task.id],
+            kwargs={"risk_retry_attempt": effective_risk_retry, "force_refresh": effective_force_refresh},
+            **apply_options,
+        )
+    except StaleDownloadAttempt as exc:
+        raise TaskOperationError("任务状态已变更，未重复投递", 409) from exc
     except Exception as exc:
         raise TaskOperationError("任务队列暂不可用，任务未重新投递", 503) from exc
+    if deferred_until is not None:
+        return {
+            "deferred": True,
+            "retry_after": countdown,
+            "not_before": deferred_until.isoformat(),
+        }
+    return None
 
 
 async def _cancel_x(db: AsyncSession, task_id: int) -> None:
@@ -176,16 +212,39 @@ async def _cancel_platform(db: AsyncSession, platform: str, task_id: int) -> Non
         from app.services.instagram_runtime import utcnow
         from app.services.instagram_store import interval_for
         state_id = options_for(task).get("state_id")
-        state = await db.get(PlatformSubscriptionState, state_id) if state_id else None
-        if state and state.scan_mode == "history":
-            states = (await db.scalars(select(PlatformSubscriptionState).where(PlatformSubscriptionState.author_id == state.author_id, PlatformSubscriptionState.scan_mode == "history"))).all()
-            for stream in states:
-                stream.enabled = stream.manual = False
-                stream.deferred_reason = "历史任务已取消，补采已暂停"
-        elif state:
-            state.manual = False
-            state.next_check_at = utcnow() + timedelta(seconds=interval_for(state.content_kind))
-            state.deferred_reason = "本次检查已取消，等待下个周期"
+        if state_id:
+            # 先无锁读取订阅元数据，再一次性按 ID 升序加锁，避免并发取消同作者多条历史任务时锁顺序反转。
+            state_meta = (await db.execute(
+                select(PlatformSubscriptionState.author_id, PlatformSubscriptionState.scan_mode)
+                .where(PlatformSubscriptionState.id == state_id)
+            )).first()
+            if state_meta and state_meta.scan_mode == "history":
+                states = (await db.scalars(
+                    select(PlatformSubscriptionState).where(
+                        PlatformSubscriptionState.author_id == state_meta.author_id,
+                        PlatformSubscriptionState.scan_mode == "history",
+                    ).order_by(PlatformSubscriptionState.id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )).all()
+                state = next((s for s in states if s.id == state_id), None)
+                if state and state.task_id == task.id:
+                    for stream in states:
+                        if stream.id != state.id and stream.task_id not in (None, task.id):
+                            continue
+                        stream.enabled = stream.manual = False
+                        if stream.task_id == task.id:
+                            stream.task_id = None
+                        stream.deferred_reason = "历史任务已取消，补采已暂停"
+            elif state_meta:
+                state = await db.get(
+                    PlatformSubscriptionState, state_id,
+                    with_for_update=True, populate_existing=True,
+                )
+                if state and state.task_id == task.id:
+                    state.manual = False
+                    state.task_id = None
+                    state.next_check_at = utcnow() + timedelta(seconds=interval_for(state.content_kind))
+                    state.deferred_reason = "本次检查已取消，等待下个周期"
     await db.commit()
     await _stop_external_process(platform, task_id, identity)
 
@@ -196,28 +255,41 @@ async def _retry_platform(db: AsyncSession, platform: str, task_id: int) -> None
     )
     if task.status not in RETRYABLE_STATUSES:
         raise TaskOperationError(f"任务状态为 {task.status}，无需重试")
-    await _stop_external_process(platform, task_id)
     if platform == "xhs" and task.source_type == "profile":
         raise TaskOperationError("小红书作者主页批量采集已搁置；当前仅保留单条笔记下载", 410)
+    ig_options = None
+    ig_state = None
+    if platform == "instagram":
+        import json
+        from app.models.models import PlatformSubscriptionState
+        from app.services.instagram_runtime import utcnow
+        ig_options = json.loads(task.instagram_options or "{}")
+        state_id = ig_options.get("state_id")
+        if state_id:
+            # 在执行任何外部进程停止或 Redis 清理副作用前，先完成订阅存在性与归属校验。
+            ig_state = await db.get(
+                PlatformSubscriptionState, state_id,
+                with_for_update=True, populate_existing=True,
+            )
+            if ig_state is None:
+                raise TaskOperationError("关联订阅不存在，无法重试该订阅任务", 409)
+            if ig_state.task_id not in (None, task.id):
+                raise TaskOperationError("该订阅已绑定其他任务，无法重绑旧任务", 409)
+    await _stop_external_process(platform, task_id)
     prepare_platform_task_for_retry(task)
     await asyncio.to_thread(redis_client.delete_platform_task_state, platform, task.id)
     await asyncio.to_thread(redis_client.delete_platform_task_pid, platform, task.id)
     if platform == "instagram":
         from app.tasks.platform_download_tasks import dispatch_instagram
         import json
-        options = json.loads(task.instagram_options or "{}")
-        options.pop("not_before", None)
-        from app.models.models import PlatformSubscriptionState
-        from app.services.instagram_runtime import utcnow
-        state_id = options.get("state_id")
-        state = await db.get(PlatformSubscriptionState, state_id) if state_id else None
-        if state:
-            state.blocked_code = None
-            state.enabled = state.manual = True
-            state.next_check_at, state.deferred_reason = utcnow(), None
+        ig_options.pop("not_before", None)
+        if ig_state:
+            ig_state.blocked_code = None
+            ig_state.enabled = ig_state.manual = True
+            ig_state.next_check_at, ig_state.deferred_reason = utcnow(), None
             # 暂停取消时会清空 task_id；重试后重新绑定，手动检查才能找到并解除它的延期。
-            state.task_id = task.id
-        task.instagram_options = json.dumps(options)
+            ig_state.task_id = task.id
+        task.instagram_options = json.dumps(ig_options)
         await db.commit()
         await asyncio.to_thread(dispatch_instagram.delay)
         return
@@ -342,15 +414,34 @@ async def operate_task(
                 await _cancel_douyin(db, task_id)
             elif action == "pause":
                 task = await _load_for_update(db, DownloadTask, task_id)
+                if task.status == "completed":
+                    raise TaskOperationError("任务已经完成，无法暂停", 409)
                 if task.status not in {"pending", "downloading"}:
                     raise TaskOperationError("只有排队或下载中的任务可以暂停")
-                await asyncio.to_thread(redis_client.pause_task, task_id)
+                old_token = task.celery_task_id
                 if task.status == "pending":
                     task.status = "paused"
+                    task.pause_requested = False
+                    # 用户暂停仅撤销当前预约令牌，不得清空仍有效的业务风控延期。
+                    task.celery_task_id = None
                     await db.commit()
+                    if old_token:
+                        try:
+                            await asyncio.to_thread(redis_client.invalidate_download_attempt, task_id, old_token)
+                        except Exception:
+                            pass
+                else:
+                    task.pause_requested = True
+                    await db.commit()
+                    if old_token:
+                        try:
+                            # 暂停快路径信号绑定当前执行令牌，避免延迟到达后误暂停恢复的新执行。
+                            await asyncio.to_thread(redis_client.pause_download_attempt, task_id, old_token)
+                        except Exception:
+                            pass
             else:
-                await _retry_douyin(db, task_id, force_refresh=action == "refresh_retry",
-                                    resume=action == "resume")
+                return await _retry_douyin(db, task_id, force_refresh=action == "refresh_retry",
+                                           resume=action == "resume")
         elif action in {"pause", "resume", "refresh_retry"}:
             raise TaskOperationError("此平台不支持该操作")
         elif platform == "x":

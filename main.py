@@ -65,6 +65,7 @@ async def activate_runtime(app: FastAPI) -> bool:
         if not await asyncio.to_thread(redis_client.check_connection):
             raise RuntimeError("Redis 尚未恢复")
         from app.services.download_publication import recover_media_publications
+        from app.services.instagram_runner import recover_instagram_publications
         from app.services.media_deletion import recover_media_deletions
         from app.services.douyin_account import (
             migrate_legacy_account_sync, recover_legacy_signature_isolation_sync,
@@ -72,6 +73,15 @@ async def activate_runtime(app: FastAPI) -> bool:
         )
         stage = "media_publication_recovery"
         await asyncio.to_thread(recover_media_publications)
+        stage = "instagram_publication_recovery"
+        from pathlib import Path
+        ig_root = Path(settings.snapshot().INSTAGRAM_DOWNLOAD_DIR).expanduser().resolve()
+        await asyncio.to_thread(
+            recover_instagram_publications,
+            ig_root,
+            max_items=20,
+            time_budget_seconds=5.0,
+        )
         stage = "media_deletion_recovery"
         await asyncio.to_thread(recover_media_deletions)
         stage = "account_migration"

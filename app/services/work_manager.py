@@ -76,9 +76,9 @@ async def _purge_tasks(db: AsyncSession, tasks: Iterable[DownloadTask]) -> int:
     ))
     for task in tasks:
         # 正在下载的任务，先暂停并清理进度缓存
-        if task.status == "downloading":
+        if task.status == "downloading" and task.celery_task_id:
             try:
-                redis_client.pause_task(task.id)
+                redis_client.pause_download_attempt(task.id, task.celery_task_id)
             except Exception:
                 pass
         try:
@@ -284,10 +284,11 @@ async def delete_author_hard(db: AsyncSession, author_id: int) -> dict:
 
         for task in tasks:
             if task.status in {"pending", "downloading", "paused"}:
-                try:
-                    redis_client.pause_task(task.id)
-                except Exception:
-                    pass
+                if task.celery_task_id:
+                    try:
+                        redis_client.pause_download_attempt(task.id, task.celery_task_id)
+                    except Exception:
+                        pass
 
                 if await asyncio.to_thread(_revoke_celery_task, task.celery_task_id):
                     revoked_tasks += 1

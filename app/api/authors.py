@@ -90,7 +90,8 @@ router = APIRouter(prefix="/authors", tags=["作者管理"])
 
 
 async def _raise_if_douyin_cooling() -> None:
-    state = await asyncio.to_thread(redis_client.get_douyin_risk_state)
+    from app.services.douyin_account import get_active_douyin_risk_state_sync
+    state = await asyncio.to_thread(get_active_douyin_risk_state_sync)
     if state.get("active"):
         exc = DouyinCooldownError(
             retry_after=int(state.get("retry_after") or 1),
@@ -1227,7 +1228,8 @@ async def get_subscription_diagnostic(db: AsyncSession = Depends(get_async_db)):
         and item.get("source") in {"task", "system", "storage-audit"}
     ][:50]
     runtime = await get_runtime_config(db)
-    risk = await asyncio.to_thread(redis_client.get_douyin_risk_state)
+    from app.services.douyin_account import get_active_douyin_risk_state_sync
+    risk = await asyncio.to_thread(get_active_douyin_risk_state_sync)
     return {
         "generated_at": generated_at,
         "service_revision": runtime_revision() or "unknown",

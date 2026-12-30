@@ -11,6 +11,7 @@
 """
 
 import requests
+import http.cookiejar
 import json
 import re
 import os
@@ -27,7 +28,11 @@ from app.core.config import settings
 from app.services.douyin_author_status import explicit_author_status
 from app.services.douyin_identity import verified_author_uid
 from app.core import redis_client
-from app.core.network_security import get_douyin_response, validate_douyin_url
+from app.core.network_security import (
+    get_douyin_response,
+    open_media_download_response,
+    validate_douyin_url,
+)
 from app.core.runtime_config import get_cached_runtime_config
 from app.core.traffic_control import wait_for_douyin_request_slot
 from app.core.request_budget import remaining_timeout, DouyinScanDeadlineExceeded
@@ -362,13 +367,30 @@ class DouyinDownloader:
         ))
         self.filepath = filepath or settings.DOWNLOAD_DIR
         self.session = requests.Session()
+        # 禁用环境认证（如 ~/.netrc / 环境代理凭证）及持久化 Set-Cookie。
+        self.session.trust_env = False
+        self.session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
         if context_user_agent:
             for header_name in ('sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform'):
                 self.headers.pop(header_name, None)
-        self.session.headers.update(self.headers)
+        api_default_headers = {
+            key: value for key, value in self.headers.items()
+            if key.lower() not in ('cookie', 'authorization', 'proxy-authorization')
+        }
+        self.session.headers.update(api_default_headers)
+        # 分享链接跳转和媒体探测/下载使用完全隔离的无凭证专用会话（禁用环境认证）。
+        self.media_session = requests.Session()
+        self.media_session.trust_env = False
+        self.media_session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        self.media_headers = {
+            key: value for key, value in api_default_headers.items()
+            if key.lower() in ('accept', 'accept-language', 'referer', 'user-agent')
+        }
+        self.media_session.headers.update(self.media_headers)
         proxy_url = getattr(request_context, "proxy_url", None)
         if proxy_url:
             self.session.proxies.update({'http': proxy_url, 'https': proxy_url})
+            self.media_session.proxies.update({'http': proxy_url, 'https': proxy_url})
         self.ms_token_scope = build_ms_token_scope(
             self.account_context_version or cookie,
             self.headers['user-agent'],
@@ -380,13 +402,54 @@ class DouyinDownloader:
         adapter = requests.adapters.HTTPAdapter(
             max_retries=self.download_retry_count
         )
+        media_adapter = requests.adapters.HTTPAdapter(
+            max_retries=self.download_retry_count
+        )
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
+        self.media_session.mount('http://', media_adapter)
+        self.media_session.mount('https://', media_adapter)
+
+    def close(self) -> None:
+        self.session.close()
+        self.media_session.close()
+
+    def probe_media_status(self, url: str, *, timeout: int = 10) -> int:
+        response, _ = open_media_download_response(
+            self.media_session,
+            "HEAD",
+            url,
+            headers=self.media_headers,
+            timeout=timeout,
+            stream=False,
+        )
+        try:
+            return int(response.status_code)
+        finally:
+            response.close()
 
     def _check_risk_gate(self) -> None:
-        """冷却期间不访问抖音业务接口，避免重复扩大风控。"""
+        """发请求前核对活跃账号版本、隔离状态与同版本冷却，避免旧/已隔离会话继续发请求。"""
+        if self.account_profile_id and self.account_context_version:
+            from app.services.douyin_account import account_context_state_sync
+            try:
+                ctx_state = account_context_state_sync(
+                    self.account_profile_id, self.account_context_version
+                )
+            except Exception as check_exc:
+                # 无法核验账号归属时失败关闭，防止旧会话或已隔离账号继续请求。
+                raise DouyinRequestError(
+                    "upstream_error", detail="account context verification unavailable"
+                ) from check_exc
+            if ctx_state in {"stale", "missing"}:
+                raise DouyinRequestError("session_changed", detail="account context superseded")
+            if ctx_state == "isolated":
+                raise DouyinRequestError("account_isolated", detail="account context isolated")
         try:
-            state = redis_client.get_douyin_risk_state()
+            state = redis_client.get_douyin_risk_state(
+                context_version=self.account_context_version,
+                require_version=bool(self.account_profile_id),
+            )
         except Exception:
             return
         if state.get("active"):
@@ -396,20 +459,43 @@ class DouyinDownloader:
             )
 
     def _record_risk_error(self, exc: DouyinRequestError) -> None:
-        if exc.code in {"signature_missing", "signature_generation_failed"}:
+        if exc.code in {"signature_missing", "signature_generation_failed", "session_changed"}:
             return
-        isolated = self._record_account_result(exc.code)
-        if isolated:
-            exc.retry_after = 0
+        cooldown_codes = {"browser_identity_missing", "argus_blocked", "rate_limited"}
+        cooldown_seconds = self.risk_cooldown_seconds
+        if self.account_profile_id:
+            try:
+                from app.services.douyin_account import record_request_result_status
+                outcome = record_request_result_status(
+                    self.account_profile_id,
+                    self.account_context_version,
+                    exc.code,
+                    cooldown_seconds=cooldown_seconds if exc.code in cooldown_codes else None,
+                    cooldown_reason=exc.detail or exc.user_message,
+                )
+            except Exception as account_exc:
+                logger.warning("更新抖音账号健康状态失败: %s", account_exc)
+                # 无法确认版本归属时不放行原风控错误进入延期/冷却逻辑。
+                raise DouyinRequestError(
+                    "upstream_error", detail="account state update unavailable"
+                ) from account_exc
+            status = outcome.get("status")
+            if status in {"stale", "missing"}:
+                # 明确传播 session_changed，防止旧 429 以 retry_after=0 落入任务延期/重投逻辑。
+                raise DouyinRequestError("session_changed", detail="account context superseded") from exc
+            if status == "isolated":
+                raise DouyinRequestError("account_isolated", detail="account context isolated") from exc
+            if outcome.get("cooldown_written") and exc.code in cooldown_codes:
+                exc.retry_after = cooldown_seconds
             return
-        if exc.code not in {"browser_identity_missing", "argus_blocked", "rate_limited"}:
+        if exc.code not in cooldown_codes:
             return
         try:
-            cooldown_seconds = self.risk_cooldown_seconds
             redis_client.set_douyin_risk_state(
                 exc.code,
                 exc.detail or exc.user_message,
                 cooldown_seconds,
+                context_version=self.account_context_version,
             )
             exc.retry_after = cooldown_seconds
         except Exception as redis_exc:
@@ -419,15 +505,26 @@ class DouyinDownloader:
         if not self.account_profile_id:
             return False
         try:
-            from app.services.douyin_account import record_request_result
-            return record_request_result(
+            from app.services.douyin_account import record_request_result_status
+            outcome = record_request_result_status(
                 self.account_profile_id,
                 self.account_context_version,
                 error_code,
             )
         except Exception as account_exc:
             logger.warning("更新抖音账号健康状态失败: %s", account_exc)
+            if error_code is None:
+                raise DouyinRequestError(
+                    "upstream_error", detail="account verification unavailable"
+                ) from account_exc
             return False
+        status = outcome.get("status")
+        if error_code is None:
+            if status in {"stale", "missing"}:
+                raise DouyinRequestError("session_changed", detail="stale success response discarded")
+            if status == "isolated" or outcome.get("isolated"):
+                raise DouyinRequestError("account_isolated", detail="account context isolated")
+        return bool(outcome.get("isolated"))
 
     def _signature_diagnostics(self) -> Dict[str, Any]:
         return douyin_signature_diagnostics(
@@ -486,6 +583,16 @@ class DouyinDownloader:
             )
             raise
 
+    def _check_anonymous_response_error(self, response) -> None:
+        """匿名分享页仅分类异常供调用方处理，不更新认证账号健康状态或全局账号冷却。"""
+        status_code = getattr(response, "status_code", None)
+        error = classify_douyin_error(
+            status_code=status_code,
+            body=getattr(response, "text", ""),
+        )
+        if error and (error.code == "argus_blocked" or (status_code or 0) >= 400):
+            raise error
+
     def _check_response_error(self, response) -> None:
         status_code = getattr(response, "status_code", None)
         error = classify_douyin_error(
@@ -499,10 +606,18 @@ class DouyinDownloader:
             raise error
         self._record_account_result()
 
-    def _get_douyin_response(self, url: str):
-        """统一执行抖音业务请求，并将网络异常转成结构化错误。"""
+    def _get_douyin_response(self, url: str, *, authenticated: bool = False):
+        """统一执行抖音请求；只有业务调用明确声明 authenticated=True 才附加账号 Cookie。"""
         original_url = url
-        is_business_api = urlsplit(original_url).path.startswith("/aweme/")
+        parsed_origin = urlsplit(original_url)
+        is_business_api = bool(authenticated)
+        if is_business_api and (
+            parsed_origin.scheme.lower() != "https"
+            or (parsed_origin.hostname or "").lower() != "www.douyin.com"
+            or parsed_origin.port not in {None, 443}
+            or not parsed_origin.path.startswith("/aweme/")
+        ):
+            raise ValueError("认证请求仅允许访问 https://www.douyin.com/aweme/ 接口")
         max_attempts = 2 if is_business_api else 1
         request_id = uuid4().hex[:12]
         force_ms_token_refresh = False
@@ -517,6 +632,7 @@ class DouyinDownloader:
                     adapter.max_retries = requests.packages.urllib3.util.Retry(total=0)
             self._check_risk_gate()
             request_url = original_url
+            signature_headers = {}
             if is_business_api:
                 try:
                     request_url = add_douyin_ms_token(
@@ -536,29 +652,48 @@ class DouyinDownloader:
                             "request_context": self._signature_diagnostics(),
                         },
                     ) from token_error
+                # 仅对明确授权的业务 API 执行账号签名链；匿名分享/网页跳转严禁写入账号身份参数。
+                try:
+                    request_url, signature_headers = add_douyin_api_signature(
+                        request_url,
+                        self.headers.get("user-agent", ""),
+                        self.headers.get("cookie", ""),
+                    )
+                except Exception as signature_error:
+                    error = DouyinRequestError(
+                        "signature_generation_failed", detail=str(signature_error)
+                    )
+                    raise error from signature_error
             try:
-                request_url, signature_headers = add_douyin_api_signature(
-                    request_url,
-                    self.headers.get("user-agent", ""),
-                    self.headers.get("cookie", ""),
-                )
-            except Exception as signature_error:
-                error = DouyinRequestError(
-                    "signature_generation_failed", detail=str(signature_error)
-                )
-                raise error from signature_error
-            try:
-                response, final_url = get_douyin_response(
-                    self.session,
-                    request_url,
-                    timeout=remaining_timeout(self.deadline, self.download_timeout),
-                    headers=signature_headers,
-                    deadline=self.deadline,
-                )
+                if is_business_api:
+                    request_headers = dict(signature_headers or {})
+                    if self.headers.get("cookie"):
+                        request_headers["cookie"] = self.headers["cookie"]
+                    response, final_url = get_douyin_response(
+                        self.session,
+                        request_url,
+                        timeout=remaining_timeout(self.deadline, self.download_timeout),
+                        headers=request_headers,
+                        deadline=self.deadline,
+                        require_https=True,
+                        reject_cross_origin_redirects=True,
+                        allowed_auth_path_prefix="/aweme/",
+                    )
+                else:
+                    # 非业务 API（分享跳转、网页重定向）不附带账号 Cookie，使用无凭证会话。
+                    response, final_url = get_douyin_response(
+                        self.media_session,
+                        request_url,
+                        timeout=remaining_timeout(self.deadline, self.download_timeout),
+                        headers=None,
+                        deadline=self.deadline,
+                        require_https=False,
+                    )
             except DouyinRequestError:
                 raise
             except requests.RequestException as exc:
-                self._record_account_result("network_error")
+                if is_business_api:
+                    self._record_account_result("network_error")
                 raise DouyinRequestError("network_error", detail=str(exc)) from exc
 
             response_error = classify_douyin_error(
@@ -566,7 +701,8 @@ class DouyinDownloader:
                 body=getattr(response, "text", ""),
             )
             if (
-                response_error
+                is_business_api
+                and response_error
                 and response_error.code == "signature_missing"
             ):
                 endpoint_path = urlsplit(final_url).path
@@ -690,7 +826,7 @@ class DouyinDownloader:
 
         raw_url = url_match.group(1).strip()
         res, redirect_url = self._get_douyin_response(raw_url)
-        self._check_response_error(res)
+        self._check_anonymous_response_error(res)
 
         if re.search(r'/video/(\d+)', redirect_url) or re.search(r'/note/(\d+)', redirect_url):
             return {"type": "work", "redirect_url": redirect_url}
@@ -717,7 +853,7 @@ class DouyinDownloader:
         aweme_id = aweme_id_match.group(1)
         api_url = f"https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id={aweme_id}&device_platform=webapp&aid=6383"
 
-        res, _ = self._get_douyin_response(api_url)
+        res, _ = self._get_douyin_response(api_url, authenticated=True)
         data = self._parse_json_response(res, expected_keys=("aweme_detail",))
         item = data.get('aweme_detail')
         if not item:
@@ -758,7 +894,7 @@ class DouyinDownloader:
         
         # 逐跳校验重定向，禁止离开受信任抖音域名或解析到内网地址。
         res, redirects_url = self._get_douyin_response(url)
-        self._check_response_error(res)
+        self._check_anonymous_response_error(res)
         
         # 从URL中提取 sec_uid
         sec_uid_match = re.search(r'user/([^/?]+)', redirects_url)
@@ -859,7 +995,7 @@ class DouyinDownloader:
             )
         
         try:
-            res, _ = self._get_douyin_response(url)
+            res, _ = self._get_douyin_response(url, authenticated=True)
             data = self._parse_json_response(res, expected_keys=("user",))
 
             user = data.get('user') or {}
@@ -922,7 +1058,7 @@ class DouyinDownloader:
             user_agent=self.headers.get("user-agent", ""),
         )
         
-        res, _ = self._get_douyin_response(url)
+        res, _ = self._get_douyin_response(url, authenticated=True)
         data = self._parse_json_response(res, expected_keys=("aweme_list",))
         
         # 校验 API 业务状态码（非致命，部分接口非0也有数据）
@@ -1034,8 +1170,8 @@ class DouyinDownloader:
         if downloaded_bytes and (not validator or resume_metadata.get("resource") != resource):
             downloaded_bytes = 0
         
-        # 构建 Range 请求头
-        headers = self.headers.copy()
+        # 构建无凭证媒体请求头（严禁携带账号 Cookie 或 Authorization）
+        headers = dict(self.media_headers)
         headers['Accept-Encoding'] = 'identity'
         if downloaded_bytes > 0:
             headers['Range'] = f'bytes={downloaded_bytes}-'
@@ -1044,12 +1180,14 @@ class DouyinDownloader:
         try:
             logger.info(f"开始下载文件: {file_path}, 资源: {resource}")
 
-            # 发起请求
-            res = self.session.get(
+            # 使用无凭证专用会话并逐跳校验重定向，避免向 CDN/第三方重定向携带账号 Cookie。
+            res, _ = open_media_download_response(
+                self.media_session,
+                "GET",
                 url,
                 headers=headers,
                 stream=True,
-                timeout=self.download_timeout
+                timeout=self.download_timeout,
             )
 
             if res.status_code in {206, 416}:
@@ -1067,7 +1205,14 @@ class DouyinDownloader:
                     downloaded_bytes = 0
                     headers.pop('Range', None)
                     headers.pop('If-Range', None)
-                    res = self.session.get(url, headers=headers, stream=True, timeout=self.download_timeout)
+                    res, _ = open_media_download_response(
+                        self.media_session,
+                        "GET",
+                        url,
+                        headers=headers,
+                        stream=True,
+                        timeout=self.download_timeout,
+                    )
                     if res.status_code != 200:
                         raise ValueError("续传响应区间或资源身份不匹配，完整重下载也未成功")
 
@@ -1092,6 +1237,13 @@ class DouyinDownloader:
                 error_msg = f"下载失败，HTTP状态码: {res.status_code}, 资源: {resource}"
                 logger.error(error_msg)
                 raise Exception(error_msg)
+
+            content_type = str(res.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if content_type in {
+                'text/html', 'application/xhtml+xml', 'application/json',
+                'text/plain', 'application/xml', 'text/xml',
+            }:
+                raise ValueError(f"媒体地址返回了非媒体内容类型: {content_type}")
 
             if total_bytes and (
                 (min_file_size and total_bytes < min_file_size)
@@ -1208,6 +1360,20 @@ class DouyinDownloader:
             actual_size = downloaded_bytes
             if actual_size <= 0 or (total_bytes and actual_size != total_bytes):
                 raise ValueError(f"下载文件完整性校验失败：实际 {actual_size} 字节，预期 {total_bytes or '非空'}")
+            with open(temp_path, 'rb') as check_file:
+                head = check_file.read(512).lstrip()
+            lowered_head = head.lower()
+            if (
+                lowered_head.startswith((b'<!doctype html', b'<html', b'<?xml', b'<error'))
+                or (
+                    head.startswith((b'{', b'['))
+                    and any(token in lowered_head for token in (b'"status_code"', b'"error"', b'"message"', b'"detail"'))
+                )
+            ):
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                Path(metadata_path).unlink(missing_ok=True)
+                raise ValueError("下载内容为错误页或 JSON 响应，已拒绝发布为媒体文件")
             if (
                 (min_file_size and actual_size < min_file_size)
                 or (max_file_size and actual_size > max_file_size)
@@ -1296,7 +1462,7 @@ class DouyinDownloader:
         """
         api_url = f"https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id={aweme_id}&device_platform=webapp&aid=6383"
         
-        res, _ = self._get_douyin_response(api_url)
+        res, _ = self._get_douyin_response(api_url, authenticated=True)
         data = self._parse_json_response(res, expected_keys=("aweme_detail",))
         
         item = data.get('aweme_detail')

@@ -298,6 +298,10 @@ class DownloadTask(Base):
     
     # 状态: pending, downloading, paused, completed, skipped, failed, cancelled
     status = Column(String(16), default="pending", index=True)
+    pause_requested = Column(Boolean, default=False, server_default=sql_text("false"), nullable=False)
+    not_before = Column(DateTime, nullable=True)
+    risk_retry_attempt = Column(Integer, default=0, server_default=sql_text("0"), nullable=False)
+    force_refresh = Column(Boolean, default=False, server_default=sql_text("false"), nullable=False)
 
     # 创建任务时固化归档规则，避免网页配置变化影响已排队任务。
     archive_rule_snapshot = Column(Text)

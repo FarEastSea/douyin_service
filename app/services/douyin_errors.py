@@ -17,6 +17,12 @@ class DouyinErrorInfo:
 
 
 ERROR_INFO = {
+    "session_changed": DouyinErrorInfo(
+        "session_changed", "authentication",
+        "抖音账号或代理配置已变更，旧请求结果已忽略。",
+        "将使用新保存的账号配置继续执行。",
+        True,
+    ),
     "account_isolated": DouyinErrorInfo(
         "account_isolated", "authentication",
         "抖音账号请求上下文已被自动隔离。",

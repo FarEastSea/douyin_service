@@ -168,6 +168,7 @@ def _profile_payload(profile: DouyinAccountProfile | None) -> dict[str, Any]:
 
 
 async def get_account_status(db) -> dict[str, Any]:
+    # 账号状态读取必须无锁：禁止在诊断等接口中持行锁跨入解密失败写回或异步线程。
     profile = await db.scalar(
         select(DouyinAccountProfile).where(DouyinAccountProfile.id == PROFILE_ID)
     )
@@ -183,8 +184,12 @@ async def save_account_profile(
     proxy_url: str | None,
 ) -> dict[str, Any]:
     profile = await db.scalar(
-        select(DouyinAccountProfile).where(DouyinAccountProfile.id == PROFILE_ID)
+        select(DouyinAccountProfile)
+        .where(DouyinAccountProfile.id == PROFILE_ID)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    previous_version = _context_version(profile) if profile is not None else None
     clean_cookie = str(cookie or "").strip()
     if profile is None and not clean_cookie:
         raise ValueError("首次保存账号档案必须提供完整 Cookie")
@@ -227,6 +232,9 @@ async def save_account_profile(
         profile.encrypted_cookie = _encrypt(clean_cookie)
         profile.cookie_fingerprint = _fingerprint(clean_cookie)
         profile.uifid_fingerprint = _fingerprint(get_cookie_value(clean_cookie, "UIFID"))
+    else:
+        # 即使仅变更 UA/代理或重存相同配置（如 A->B->A），也重新生成密文以获得唯一会话版本。
+        profile.encrypted_cookie = _encrypt(_decrypt(profile.encrypted_cookie))
 
     profile.user_agent = clean_user_agent
     profile.proxy_enabled = effective_proxy_enabled
@@ -243,12 +251,100 @@ async def save_account_profile(
     profile.last_failure_code = None
     await db.commit()
     await db.refresh(profile)
-    try:
-        await asyncio.to_thread(redis_client.clear_douyin_risk_state)
-    except Exception:
-        # 账号档案已经提交；共享缓存恢复后按最新档案继续请求。
-        pass
+    if previous_version is not None:
+        try:
+            # 只删除明确属于被替换旧版本（或遗留无版本）的冷却，绝不误删并发 A->B->C 中 C 的新冷却。
+            await asyncio.to_thread(
+                redis_client.clear_douyin_risk_state,
+                expected_context_version=previous_version,
+            )
+        except Exception:
+            # 账号档案已经提交；共享缓存恢复后按最新档案继续请求。
+            pass
     return _profile_payload(profile)
+
+
+def _isolate_on_decryption_failure_sync(profile_id: int, expected_version: str, detail: str) -> None:
+    """在独立短事务的行锁内核对版本后才隔离，避免旧解密失败覆盖并发保存的新账号。"""
+    db = get_sync_db()
+    try:
+        profile = db.execute(
+            select(DouyinAccountProfile)
+            .where(DouyinAccountProfile.id == profile_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if profile is None or _context_version(profile) != expected_version:
+            db.rollback()
+            raise DouyinRequestError("session_changed", detail="account context superseded during decryption")
+        profile.status = "isolated"
+        profile.isolation_reason = "credential_decryption_failed"
+        profile.last_failure_code = "credential_decryption_failed"
+        profile.last_failure_at = datetime.now()
+        try:
+            redis_client.set_douyin_risk_state(
+                "account_isolated",
+                "credential_decryption_failed",
+                0,
+                context_version=expected_version,
+            )
+        except Exception:
+            pass
+        db.commit()
+        raise DouyinRequestError("account_isolated", detail=detail)
+    finally:
+        db.close()
+
+
+def get_active_context_version_sync(profile_id: int = PROFILE_ID) -> str | None:
+    """无锁读取当前账号上下文版本，供调度入口按版本查询冷却状态。"""
+    db = get_sync_db()
+    try:
+        profile = db.execute(
+            select(DouyinAccountProfile).where(DouyinAccountProfile.id == profile_id)
+        ).scalar_one_or_none()
+        return _context_version(profile) if profile is not None else None
+    finally:
+        db.close()
+
+
+def get_active_douyin_risk_state_sync(profile_id: int = PROFILE_ID) -> dict[str, Any]:
+    """统一读取当前活跃账号版本的抖音风控状态；缺失账号/Redis 故障时绝不回退无版本全局状态。"""
+    try:
+        active_version = get_active_context_version_sync(profile_id)
+    except Exception:
+        return {
+            "active": False,
+            "error_type": None,
+            "reason": None,
+            "last_seen_at": None,
+            "retry_after": 0,
+            "context_version": None,
+            "state_unavailable": True,
+        }
+    if not active_version:
+        return {
+            "active": False,
+            "error_type": None,
+            "reason": None,
+            "last_seen_at": None,
+            "retry_after": 0,
+            "context_version": None,
+            "state_unavailable": False,
+            "profile_missing": True,
+        }
+    try:
+        return redis_client.get_douyin_risk_state(context_version=active_version, require_version=True)
+    except Exception:
+        return {
+            "active": False,
+            "error_type": None,
+            "reason": None,
+            "last_seen_at": None,
+            "retry_after": 0,
+            "context_version": active_version,
+            "state_unavailable": True,
+        }
 
 
 def get_request_context_sync(db) -> DouyinRequestContext:
@@ -257,77 +353,88 @@ def get_request_context_sync(db) -> DouyinRequestContext:
     ).scalar_one_or_none()
     if profile is None or not profile.encrypted_cookie:
         raise DouyinRequestError("cookie_invalid", detail="douyin account profile is not configured")
+    context_version = _context_version(profile)
+    # 无锁读取路径绝不重写全局 Redis 冷却/隔离键，避免旧快照延迟覆盖新账号冷却。
     if profile.status == "isolated":
-        try:
-            redis_client.set_douyin_risk_state("account_isolated", profile.isolation_reason or "isolated", 0)
-        except Exception:
-            pass
         raise DouyinRequestError("account_isolated", detail=profile.isolation_reason or "isolated")
     try:
         return DouyinRequestContext(
             profile_id=profile.id,
-            context_version=_context_version(profile),
+            context_version=context_version,
             cookie=_decrypt(profile.encrypted_cookie),
             user_agent=_normalize_user_agent(profile.user_agent),
             proxy_url=_decrypt(profile.encrypted_proxy_url) if profile.proxy_enabled else None,
         )
     except (RuntimeError, ValueError) as exc:
-        profile.status = "isolated"
-        profile.isolation_reason = "credential_decryption_failed"
-        profile.last_failure_code = "credential_decryption_failed"
-        profile.last_failure_at = datetime.now()
-        db.commit()
-        try:
-            redis_client.set_douyin_risk_state(
-                "account_isolated", "credential_decryption_failed", 0
-            )
-        except Exception:
-            pass
-        raise DouyinRequestError("account_isolated", detail=str(exc)) from exc
+        _isolate_on_decryption_failure_sync(profile.id, context_version, str(exc))
 
 
 async def get_request_context(db) -> DouyinRequestContext:
+    # 普通上下文读取必须无锁：禁止跨越外部网络请求持有账号行锁，也不重写全局 Redis 状态。
     profile = await db.scalar(
         select(DouyinAccountProfile).where(DouyinAccountProfile.id == PROFILE_ID)
     )
     if profile is None or not profile.encrypted_cookie:
         raise DouyinRequestError("cookie_invalid", detail="douyin account profile is not configured")
+    context_version = _context_version(profile)
     if profile.status == "isolated":
-        try:
-            redis_client.set_douyin_risk_state("account_isolated", profile.isolation_reason or "isolated", 0)
-        except Exception:
-            pass
         raise DouyinRequestError("account_isolated", detail=profile.isolation_reason or "isolated")
     try:
         return DouyinRequestContext(
             profile_id=profile.id,
-            context_version=_context_version(profile),
+            context_version=context_version,
             cookie=_decrypt(profile.encrypted_cookie),
             user_agent=_normalize_user_agent(profile.user_agent),
             proxy_url=_decrypt(profile.encrypted_proxy_url) if profile.proxy_enabled else None,
         )
     except (RuntimeError, ValueError) as exc:
-        profile.status = "isolated"
-        profile.isolation_reason = "credential_decryption_failed"
-        profile.last_failure_code = "credential_decryption_failed"
-        profile.last_failure_at = datetime.now()
-        await db.commit()
-        try:
-            redis_client.set_douyin_risk_state(
-                "account_isolated", "credential_decryption_failed", 0
-            )
-        except Exception:
-            pass
-        raise DouyinRequestError("account_isolated", detail=str(exc)) from exc
+        await asyncio.to_thread(
+            _isolate_on_decryption_failure_sync, profile.id, context_version, str(exc)
+        )
 
 
-def record_request_result(
+def account_context_state_sync(
+    profile_id: int | None,
+    context_version: str | None,
+) -> str:
+    """无锁检查账号上下文状态，返回 current / stale / isolated / missing。"""
+    if not profile_id or not context_version:
+        return "missing"
+    db = get_sync_db()
+    try:
+        profile = db.execute(
+            select(DouyinAccountProfile).where(DouyinAccountProfile.id == profile_id)
+        ).scalar_one_or_none()
+        if profile is None:
+            return "missing"
+        if _context_version(profile) != context_version:
+            return "stale"
+        if profile.status == "isolated":
+            return "isolated"
+        return "current"
+    finally:
+        db.close()
+
+
+def is_account_context_current_sync(
+    profile_id: int | None,
+    context_version: str | None,
+) -> bool:
+    """仅当上下文版本匹配且账号未被隔离时返回 True。"""
+    return account_context_state_sync(profile_id, context_version) == "current"
+
+
+def record_request_result_status(
     profile_id: int | None,
     context_version: str | None,
     error_code: str | None = None,
-) -> bool:
+    *,
+    cooldown_seconds: int | None = None,
+    cooldown_reason: str | None = None,
+) -> dict[str, Any]:
+    """在账号行锁内核对版本并更新健康状态及同版本冷却，区分 stale 与 isolated。"""
     if not profile_id:
-        return False
+        return {"status": "unmanaged", "isolated": False, "cooldown_written": False}
     db = get_sync_db()
     try:
         profile = db.execute(
@@ -336,9 +443,15 @@ def record_request_result(
             .with_for_update()
         ).scalar_one_or_none()
         if profile is None:
-            return False
-        if not context_version or _context_version(profile) != context_version:
-            return profile.status == "isolated"
+            return {"status": "missing", "isolated": False, "cooldown_written": False}
+        active_version = _context_version(profile)
+        if not context_version or active_version != context_version:
+            return {
+                "status": "stale",
+                "isolated": False,
+                "cooldown_written": False,
+                "active_version": active_version,
+            }
         now = datetime.now()
         profile.last_checked_at = now
         if profile.status == "isolated":
@@ -348,7 +461,8 @@ def record_request_result(
                 profile.last_failure_at = now
                 profile.last_failure_code = error_code
             db.commit()
-            return True
+            return {"status": "isolated", "isolated": True, "cooldown_written": False}
+        cooldown_written = False
         if error_code is None:
             profile.status = "healthy"
             profile.isolation_reason = None
@@ -370,14 +484,47 @@ def record_request_result(
             if isolate:
                 try:
                     redis_client.set_douyin_risk_state(
-                        "account_isolated", error_code, 0
+                        "account_isolated",
+                        error_code,
+                        0,
+                        context_version=active_version,
                     )
+                    cooldown_written = True
+                except Exception:
+                    pass
+            elif (
+                cooldown_seconds is not None
+                and cooldown_seconds > 0
+                and error_code in {"browser_identity_missing", "argus_blocked", "rate_limited"}
+            ):
+                # 持有账号档案行锁期间写入同版本冷却，避免与并发换号交错。
+                try:
+                    redis_client.set_douyin_risk_state(
+                        error_code,
+                        cooldown_reason or error_code,
+                        cooldown_seconds,
+                        context_version=active_version,
+                    )
+                    cooldown_written = True
                 except Exception:
                     pass
         db.commit()
-        return profile.status == "isolated"
+        return {
+            "status": "isolated" if profile.status == "isolated" else "recorded",
+            "isolated": profile.status == "isolated",
+            "cooldown_written": cooldown_written,
+        }
     finally:
         db.close()
+
+
+def record_request_result(
+    profile_id: int | None,
+    context_version: str | None,
+    error_code: str | None = None,
+) -> bool:
+    result = record_request_result_status(profile_id, context_version, error_code)
+    return bool(result.get("isolated"))
 
 
 def migrate_legacy_account_sync() -> bool:
